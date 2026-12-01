@@ -25,11 +25,13 @@
 
 class LoginTicketService;
 class EmailVerificationService;
+class ApnsService;
 /** @brief 用户 HTTP 协议边界：检查 JSON，调用 Service，映射状态与错误；在线通知在持久化成功后进行。 */
 class UserHandler {
 public:
     explicit UserHandler(UserService& userService,RegisterService& registerService,
-        LoginService& loginService,KeyService& keyService,WebSocketPool& webSocketPool, LoginTicketService& tickets, EmailVerificationService& emailVerificationService);
+        LoginService& loginService,KeyService& keyService,WebSocketPool& webSocketPool, LoginTicketService& tickets,
+        EmailVerificationService& emailVerificationService, ApnsService& apnsService);
     HttpResponse getUser(const HttpRequest& request);
     HttpResponse Register(const HttpRequest& request);
     HttpResponse LoginByEmail(const HttpRequest& request);
@@ -45,6 +47,7 @@ public:
     HttpResponse CheckRegistrationAvailaility(const HttpRequest& request);
     HttpResponse GetVerificationEmailCode(const HttpRequest& request);
     HttpResponse uploadAvatar(const HttpRequest& request,const boost::uuids::uuid& my_uuid);
+    HttpResponse register_installation_id(const HttpRequest& request);
     HttpResponse get_avatar(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
 
 
@@ -59,6 +62,7 @@ private:
     WebSocketPool &webSocketPool_;
     LoginTicketService& tickets_;
     EmailVerificationService& emailVerificationService_;
+    ApnsService& apnsService_;
 
 };
 

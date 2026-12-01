@@ -123,6 +123,15 @@ add_executable(cpp_backend_server src/main.cpp
         src/service/EmailVerificationService.cpp
         include/service/EmailVerificationService.h
         include/domain/EmailVerifcationResult.h
+        src/service/CallService.cpp
+        include/service/CallService.h
+        src/repository/CallRepository.cpp
+        include/repository/CallRepository.h
+        src/service/ApnsService.cpp
+        include/service/ApnsService.h
+        src/repository/ApnsRepository.cpp
+        include/repository/ApnsRepository.h
+        include/domain/Installation.h
 )
 target_include_directories(
         cpp_backend_server
@@ -259,18 +268,23 @@ set_tests_properties(database_pool_smoke PROPERTIES
 )
 
 
-add_executable(login_ticket_isolated_test
-    tests/login_ticket_isolated/test.cpp
-    src/repository/LoginTicketRepository.cpp
-    src/service/LoginTicketService.cpp
-    src/service/LoginService.cpp)
-target_include_directories(login_ticket_isolated_test PRIVATE
-    tests/login_ticket_isolated/fakes
-    tests/message_storage_isolated/fakes
-    include)
-target_link_libraries(login_ticket_isolated_test PRIVATE Threads::Threads)
-add_test(NAME login_ticket_isolated COMMAND login_ticket_isolated_test)
-set_tests_properties(login_ticket_isolated PROPERTIES TIMEOUT 20)
+# Test doubles redefine Boost / service types. Keep them out of the normal IDE model.
+# Enable explicitly with -DBUILD_LOGIN_TICKET_ISOLATED_TEST=ON.
+option(BUILD_LOGIN_TICKET_ISOLATED_TEST "Build login-ticket tests with fake dependencies" OFF)
+if(BUILD_LOGIN_TICKET_ISOLATED_TEST)
+    add_executable(login_ticket_isolated_test
+        tests/login_ticket_isolated/test.cpp
+        src/repository/LoginTicketRepository.cpp
+        src/service/LoginTicketService.cpp
+        src/service/LoginService.cpp)
+    target_include_directories(login_ticket_isolated_test PRIVATE
+        tests/login_ticket_isolated/fakes
+        tests/message_storage_isolated/fakes
+        include)
+    target_link_libraries(login_ticket_isolated_test PRIVATE Threads::Threads)
+    add_test(NAME login_ticket_isolated COMMAND login_ticket_isolated_test)
+    set_tests_properties(login_ticket_isolated PROPERTIES TIMEOUT 20)
+endif()
 
 add_executable(upload_http_headers_test tests/upload_http_headers_test.cpp src/file/UploadHttpParser.cpp src/http/HttpRequestHeadParser.cpp)
 target_include_directories(upload_http_headers_test PRIVATE ${PROJECT_SOURCE_DIR}/include)

@@ -8,6 +8,7 @@
 #include "handler/LoginTicketResponse.h"
 #include "service/LoginTicketService.h"
 #include "service/EmailVerificationService.h"
+#include "service/ApnsService.h"
 #include <regex>
 #include "nlohmann/json.hpp"
 #include <boost/uuid/string_generator.hpp>
@@ -186,8 +187,47 @@ std::string UserHandler::conversionInput(const std::string& input) {
 }
 
 UserHandler::UserHandler(UserService& userService,RegisterService& registerService,
-    LoginService &loginService,KeyService& keyService,WebSocketPool &web_socket_pool, LoginTicketService& tickets, EmailVerificationService& emailVerificationService): userService_(userService),registerService_(registerService)
-,loginService_(loginService),keyService_(keyService),webSocketPool_(web_socket_pool), tickets_(tickets), emailVerificationService_(emailVerificationService){}
+    LoginService &loginService,KeyService& keyService,WebSocketPool &web_socket_pool, LoginTicketService& tickets,
+    EmailVerificationService& emailVerificationService, ApnsService& apnsService): userService_(userService),registerService_(registerService)
+,loginService_(loginService),keyService_(keyService),webSocketPool_(web_socket_pool), tickets_(tickets),
+emailVerificationService_(emailVerificationService), apnsService_(apnsService){}
+
+HttpResponse UserHandler::register_installation_id(const HttpRequest& request) {
+    backend::logging::Scope operationLog{"UserHandler", "register_installation_id"};
+    const auto failure = [](HttpStatus status, const char* code, const char* message) {
+        auto response = ErrorResponseMaker(status, code, message);
+        response.headers["Cache-Control"] = "no-store";
+        return response;
+    };
+    // 创建入口不接受旧安装 ID 或 secret，避免将创建误用为覆盖或找回。
+    if (!request.body.empty()) {
+        const auto body = nlohmann::json::parse(request.body, nullptr, false);
+        if (body.is_discarded() || !body.is_object())
+            return failure(HttpStatus::Bad_Request, "invalid_json", "Request body must be a JSON object");
+        if (!body.empty())
+            return failure(HttpStatus::Bad_Request, "invalid_request", "Installation creation accepts no fields");
+    }
+    try {
+        const auto credentials = apnsService_.registerInstallation();
+        HttpResponse response;
+        response.status = HttpStatus::Created;
+        response.headers["Content-Type"] = "application/json";
+        response.headers["Cache-Control"] = "no-store";
+        response.body = nlohmann::json{
+            {"installation_id", boost::uuids::to_string(credentials.installation_id)},
+            {"installation_secret", credentials.installation_secret}
+        }.dump();
+        return response;
+    } catch (const DatabaseError& error) {
+        if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08"))
+            return failure(HttpStatus::Service_Unavailable, "database_unavailable", "Service temporarily unavailable");
+        if (error.code() == "40001" || error.code() == "40P01")
+            return failure(HttpStatus::Service_Unavailable, "retry_later", "Please retry later");
+        return failure(HttpStatus::Internal_Server_Error, "installation_create_failed", "Unable to create installation");
+    } catch (const std::exception&) {
+        return failure(HttpStatus::Internal_Server_Error, "installation_create_failed", "Unable to create installation");
+    }
+}
 
 HttpResponse UserHandler::Register(const HttpRequest &request) {
     backend::logging::Scope operationLog{"UserHandler", "Register"};

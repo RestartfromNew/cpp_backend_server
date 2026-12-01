@@ -12,6 +12,8 @@
 #include "repository/UserRepository.h"
 #include "handler/RefreshTokenHandler.h"
 #include "server/Connection.h"
+#include "service/ApnsService.h"
+#include "repository/ApnsRepository.h"
 #include "server/TcpServer.h"
 #include "service/UserService.h"
 #include "http/HttpResponseGenerator.h"
@@ -39,6 +41,8 @@
 #include "repository/EnvelopeRepository.h"
 #include "repository/FileRepository.h"
 #include "service/FileService.h"
+#include "repository/CallRepository.h"
+#include "service/CallService.h"
 #include "service/EmailVerificationService.h"
 #include <curl/curl.h>
 #include "file/UploadReactor.h"
@@ -148,8 +152,12 @@ int main()
         ChatService chat_service{envelopeRepository};
         FileRepository file_repository{databasePool};
         FileService file_service{file_repository};
+        ApnsRepository apns_repository{databasePool};
+        ApnsService apns_service{apns_repository};
 
-        ServiceThreadPool service_thread_pool(4, chat_service, file_service);
+        CallRepository call_repository{databasePool};
+        CallService call_service{call_repository};
+        ServiceThreadPool service_thread_pool(4, chat_service, file_service, call_service);
         SessionIdentityService sessionIdentityService{userRepository};
         WebSocketDispatcher web_socket_dispatcher(service_thread_pool, authMiddleWare, sessionIdentityService,
             [&userService](const boost::uuids::uuid& user_id, std::string_view jpeg_bytes) {
@@ -164,7 +172,8 @@ int main()
             }
         });
         EmailVerificationService emailVerificationService{userRepository};
-        UserHandler userHandler{userService,registerService,loginService,keyService,web_socket_pool,loginTickets,emailVerificationService};
+        UserHandler userHandler{userService,registerService,loginService,keyService,web_socket_pool,
+            loginTickets,emailVerificationService,apns_service};
         ChatHandler chatHandler{keyService,loginTickets};
         Router router{authMiddleWare};
         router.addProtectedRoute(
@@ -286,6 +295,16 @@ int main()
 
                 //返回一个HttpResponse
                 HttpResponse response=userHandler.Register(request);
+                response.headers["Content-Type"] = "application/json";
+                return response;
+            }
+            );
+        router.addRoute(
+            HttpMethod::POST,
+            "/register_installation",
+            [&userHandler](const HttpRequest& request)->HttpResponse {
+                //返回一个HttpResponse
+                HttpResponse response=userHandler.register_installation_id(request);
                 response.headers["Content-Type"] = "application/json";
                 return response;
             }

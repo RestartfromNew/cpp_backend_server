@@ -18,6 +18,7 @@
 
 #include "FileService.h"
 #include "service/ChatService.h"
+#include "service/CallService.h"
 
 /** @brief 执行可能查库的业务 Task；互斥队列取出后释放锁再执行。回复回投 Worker，不能在业务线程改 Session。 */
 class ServiceThreadPool {
@@ -25,7 +26,9 @@ public:
     using Task=std::function<void()>;
     ChatService& chatService;
     FileService& fileService;
-    ServiceThreadPool(int threadCount, ChatService& chatService,FileService& fileService);
+    CallService& callService;
+    ServiceThreadPool(int threadCount, ChatService& chatService, FileService& fileService,
+        CallService& callService);
     void init();
     void receiveTask(Task task);
     // 停止接收后排空已入队任务并 join；由所有者线程调用，不能在自己的业务 Task 内等待自身退出。

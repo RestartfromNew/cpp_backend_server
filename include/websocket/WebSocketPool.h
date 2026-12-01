@@ -33,6 +33,23 @@ struct OnlineConnection {
     std::uint64_t session_id;  // 防止断线后 fd 重用
     boost::uuids::uuid user_id;
 };
+enum class  CallState {
+    Ringing,Connecting, CallEnded,Calling
+};
+struct CallRecord {
+    boost::uuids::uuid caller_id;
+    boost::uuids::uuid receiver_id;
+    boost::uuids::uuid request_id;
+    boost::uuids::uuid call_id;
+    boost::uuids::uuid caller_device_id;
+    boost::uuids::uuid receiver_device_id;
+    CallState call_state;
+    std::chrono::steady_clock::time_point ring_deadline;
+    // 尚未接通时为空；媒体连接成功后设置。
+    std::optional<std::chrono::steady_clock::time_point> connected_at;
+    std::chrono::seconds duration{0};
+};
+
 class WebSocketDispatcher;
 
 /** @brief 互斥保护设备在线目录并转投目标 Worker；不共享 Session 对象，不持有独立业务 Task 执行队列。 */
@@ -51,6 +68,8 @@ class WebSocketPool {
     void removeIndex(const boost::uuids::uuid &device_id,std::size_t worker_id,int fd,std::uint64_t session_id);
     // HTTP/owner threads only; never wait from a WebSocket worker.
     bool closeSession(const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
+    void createNewCall(const boost::uuids::uuid &call_id);
+
 private:
     //device_id 和worker的归谁关系
     std::unordered_map<boost::uuids::uuid,OnlineConnection> online_connections_;
@@ -63,6 +82,7 @@ private:
     bool stopping = true;
     std::size_t next_worker_ = 0;
     SessionIdentityService &sessionIdentityService_;
+    std::unordered_map<boost::uuids::uuid,CallRecord> CallMap;
 
 };
 
