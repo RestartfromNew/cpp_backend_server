@@ -810,3 +810,29 @@ bool UserRepository::checkUsernameAvaliability(const std::string &register_info)
     // 与注册时的小写用户名保持一致；true 表示可用。
     return result.rowCount() == 0;
 }
+std::optional<std::uint64_t> UserRepository::getPrekeyNumber(
+    const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
+    backend::logging::Scope operationLog{"UserRepository", "getPrekeyNumber"};
+    const std::string parameters[] = {
+        boost::uuids::to_string(user_id), boost::uuids::to_string(device_id)};
+    ConnectionLease lease{databasePool_};
+    // 同一SQL快照内校验归属和状态；不领取、不锁定、不修改任何预密钥。
+    const auto result = lease.connection().execute(R"(
+        SELECT (
+            SELECT count(*) FROM app.device_one_time_prekeys AS pk
+            WHERE pk.device_id = ud.device_id AND pk.state = 'available'
+        ) AS available_count
+        FROM app.user_devices AS ud
+        JOIN app.users AS u ON u.id = ud.user_id
+        WHERE ud.user_id = $1::uuid AND ud.device_id = $2::uuid
+          AND ud.status = 'active' AND u.is_active = TRUE
+    )", parameters);
+    if (result.rowCount() == 0) return std::nullopt;
+    if (result.rowCount() != 1) throw std::runtime_error("Invalid device inventory result");
+    const auto text = result.value(0, 0);
+    std::uint64_t count{};
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), count);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw std::runtime_error("Invalid prekey inventory count");
+    return count;
+}

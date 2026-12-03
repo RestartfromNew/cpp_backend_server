@@ -4,6 +4,8 @@
 
 #ifndef CPP_BACKEND_SERVER_USERSERVICE_H
 #define CPP_BACKEND_SERVER_USERSERVICE_H
+#include <cstdint>
+#include <optional>
 #include <string_view>
 #include <variant>
 #include <functional>
@@ -61,6 +63,10 @@ public:
 
     std::optional<std::string> getAvatarByID(const boost::uuids::uuid& avatar_id, const boost::uuids::uuid& my_uuid);
 
+
+    // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
+    std::optional<std::uint64_t> getPrekeyNumber(const boost::uuids::uuid& user_id,
+        const boost::uuids::uuid& device_id);
 
 private:
     bool verifyPassword( const std::string &password_hash, const std::string &password );

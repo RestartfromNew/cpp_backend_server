@@ -236,6 +236,13 @@ int main()
         );
 
         router.addProtectedRoute(
+            HttpMethod::GET,
+            "/prekey_inventory",
+            [&userHandler](const HttpRequest& request, const boost::uuids::uuid& user_id)->HttpResponse {
+                return userHandler.getPrekeyNumber(request, user_id);
+            }
+        );
+        router.addProtectedRoute(
             HttpMethod::POST,
             "/upload_one_time_prekeys",
             [&chatHandler](const HttpRequest& request, const boost::uuids::uuid& user_id)->HttpResponse {

@@ -1051,3 +1051,58 @@ HttpResponse UserHandler::bindingIOStoken(const HttpRequest& request, const boos
         return failure(HttpStatus::Internal_Server_Error, "apns_binding_failed", "Unable to save APNs binding");
     }
 }
+
+HttpResponse UserHandler::getPrekeyNumber(
+    const HttpRequest& request, const boost::uuids::uuid& my_uuid) {
+    backend::logging::Scope operationLog{"UserHandler", "getPrekeyNumber"};
+    const auto failure = [](HttpStatus status, std::string_view code, std::string_view message) {
+        auto response = ErrorResponseMaker(status, code, message);
+        response.headers["Cache-Control"] = "no-store";
+        return response;
+    };
+    if (!request.body.empty())
+        return failure(HttpStatus::Bad_Request, "unexpected_request_body", "This GET endpoint does not accept a body");
+    // HTTP头名称不区分大小写；拒绝不同大小写重复传入，避免设备选择歧义。
+    const std::string* device_text = nullptr;
+    for (const auto& [name, value] : request.headers) {
+        std::string lowered = name;
+        std::transform(lowered.begin(), lowered.end(), lowered.begin(), [](unsigned char ch) {
+            return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : static_cast<char>(ch);
+        });
+        if (lowered != "deviceid") continue;
+        if (device_text)
+            return failure(HttpStatus::Bad_Request, "duplicate_device_id", "Supply deviceID only once");
+        device_text = &value;
+    }
+    if (!device_text)
+        return failure(HttpStatus::Bad_Request, "missing_device_id", "deviceID header is required");
+    boost::uuids::uuid device_id;
+    try {
+        if (device_text->size() != 36 || (*device_text)[8] != '-' || (*device_text)[13] != '-' ||
+            (*device_text)[18] != '-' || (*device_text)[23] != '-')
+            throw std::invalid_argument("UUID format");
+        device_id = boost::uuids::string_generator{}(*device_text);
+        if (device_id.is_nil()) throw std::invalid_argument("Nil UUID");
+    } catch (const std::exception&) {
+        return failure(HttpStatus::Bad_Request, "invalid_device_id", "deviceID must be a non-nil UUID");
+    }
+    try {
+        const auto count = userService_.getPrekeyNumber(my_uuid, device_id);
+        if (!count)
+            return failure(HttpStatus::Forbidden, "device_unavailable", "An active device belonging to the current user is required");
+        HttpResponse response;
+        response.status = HttpStatus::Ok;
+        response.headers["Content-Type"] = "application/json";
+        response.headers["Cache-Control"] = "no-store";
+        response.body = nlohmann::json{
+            {"device_id", boost::uuids::to_string(device_id)}, {"available_count", *count}
+        }.dump();
+        return response;
+    } catch (const DatabaseError& error) {
+        if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08"))
+            return failure(HttpStatus::Service_Unavailable, "database_unavailable", "Service temporarily unavailable");
+        return failure(HttpStatus::Internal_Server_Error, "prekey_inventory_failed", "Unable to query prekey inventory");
+    } catch (const std::exception&) {
+        return failure(HttpStatus::Internal_Server_Error, "prekey_inventory_failed", "Unable to query prekey inventory");
+    }
+}

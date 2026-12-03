@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-12-02（更新APNs绑定响应、缓存同步及iOS token和切号接入说明）。
+更新时间：2026-12-02（新增受保护GET prekey库存查询及客户端补充流程）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -44,6 +44,7 @@ X-User-Email: alice@example.com
 | 方法 | 路径 | 认证方式 | 当前用途 |
 | --- | --- | --- | --- |
 | POST | `/binding_apns_token` | 必须 | APNs绑定落库及Redis同步；客户端接入见第27节 |
+| GET | `/prekey_inventory` | 必须 | 查询当前用户设备的可用prekey数量，见第28节 |
 | POST | /get_email_verification_code | 不需要 | 申请注册邮箱验证码 |
 | POST | `/register_by_email` | 不需要 | 邮箱密码注册 |
 | GET | /check_registration_availability | 不需要 | 查询邮箱或用户名是否已注册 |
@@ -2311,3 +2312,72 @@ VoIP通过PKPushRegistry登记.voIP，在pushRegistry(_:didUpdate:for:)中取pus
 客户端应统一串行化绑定请求，退避重试，禁止旧账号任务复活。服务端尚无请求预期版本协议、持久化恢复及注销解绑，所以这些客户端措施只能减少竞态，不构成严格的切号隔离保证。
 
 验收至少覆盖：alert/voip分别登记、token不变切号、token变化、A请求未完成时切B、Redis故障返回200且false、退出不登录其他账号、安装凭据丢失、环境不匹配。真实推送验收需另外验证APNs发送、通知权限和终端接收。
+
+## 28. 查询当前设备可用prekey数量
+
+### 28.1 请求
+
+```http
+GET /prekey_inventory
+Authorization: Bearer ACCESS_TOKEN
+deviceID: 22222222-2222-4222-8222-222222222222
+```
+
+受保护接口，必须使用完成登录/设备验证后取得的Access Token；login_ticket不能替代。无请求体，不接收好友ID或body.user_id。deviceID指定当前账号自己的业务设备，不是installation_id；请求头名称大小写不敏感，值必须是36字符带连字符的非零UUID。Header缺失、格式错误或不同大小写重复传入均拒绝。
+
+调用链：main受保护GET路由 → UserHandler::getPrekeyNumber → UserService::getPrekeyNumber → UserRepository::getPrekeyNumber。
+
+### 28.2 成功响应
+
+HTTP 200，Content-Type: application/json，Cache-Control: no-store。
+
+```json
+{
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "available_count": 6
+}
+```
+
+available_count为非负整数，只统计app.device_one_time_prekeys中该device_id且state='available'的记录；claimed不计入，其他设备的库存也不计入。合法设备库存为空时返回200和0，不返回404。
+
+同一条SQL中验证设备属于Access Token对应用户、设备status='active'且用户is_active=true。不读取或返回公钥内容，不修改或锁定库存，不自动生成密钥。数量是查询时的快照，不是预留保证；并发领取可能使数量马上变化。暂时被其他事务锁住、但快照中仍为available的记录可能计入数量，因此数量大于0不保证领取接口此刻必定成功。
+
+### 28.3 错误
+
+沿用通用error.code/message格式：
+
+| HTTP | error.code | 条件 |
+|---|---|---|
+| 401 | invalid_access_token / access_token_expired | 缺失、无效或过期Access Token，由Router处理 |
+| 400 | unexpected_request_body | GET携带非空body |
+| 400 | missing_device_id | 缺少deviceID请求头 |
+| 400 | invalid_device_id | 空值、非UUID或全零UUID |
+| 400 | duplicate_device_id | Handler看到大小写不同的重复deviceID头 |
+| 403 | device_unavailable | 设备不存在、不属于当前用户、设备非active或用户非active；不区分以避免泄露他人设备信息 |
+| 503 | database_unavailable | 数据库连接不可用 |
+| 500 | prekey_inventory_failed | 其他查询或结果解析错误 |
+
+Handler产生的成功和失败响应均no-store，Router提前返回的认证错误沿用原有响应头。未通过格式校验不查库。
+
+### 28.4 客户端补充流程
+
+1. 完成当前账号和设备认证后，用自己的device_id查询；应用回前台、建立新会话后可按需刷新，避免持续高频轮询。
+2. 本地可采用“低于10个时补到30个”的策略，这是客户端建议，不是服务器强制阈值。
+3. 客户端生成全新的prekey及不重复的prekey_id，先在本地安全保存对应私钥，再通过POST /upload_one_time_prekeys上传公钥。
+4. 上传接口每批只允许1～10条，超过10要拆批；await每批响应，避免同一设备多个补充任务同时生成重复编号。
+5. 例：查到6个，需要补24个，分成10+10+4三批。领取可能并发进行，所以完成后可以重新查询，不要求数字严格等于30。
+6. 上传409 prekey_already_exists不能视为整批成功；当前整批事务回滚。超时则结果不确定，先核实/协调上传，不能丢弃可能已上传公钥对应的本地私钥。
+7. 切号后取消旧账号库存补充队列，只用新账号的认证及业务设备；不能将A设备私钥或device_id用于B。
+
+本接口只提供库存查询，不解决客户端重复领取、设备目标错误或暂时锁定造成的prekey_unavailable。
+
+### 28.5 Ubuntu调用
+
+```bash
+curl -i --max-time 10 \
+  'https://aittelegramapi.uk/prekey_inventory' \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "deviceID: $DEVICE_ID"
+```
+
+无需新表或迁移，使用现有users、user_devices、device_one_time_prekeys。应用数据库角色需有SELECT权限。实现已进行20项模拟数据库/UUID的隔离边界检查；完整Linux构建、真实数据库和手机联调仍需部署验收。

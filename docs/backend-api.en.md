@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-12-02 (APNs binding responses, Redis TTL and iOS token/account-switch guidance).
+Last updated: 2026-12-02 (protected GET prekey inventory and client replenishment).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -44,6 +44,7 @@ Let the client calculate `Content-Length`. For ordinary protected routes, use `a
 | Method | Path | Authentication | Current purpose |
 | --- | --- | --- | --- |
 | POST | `/binding_apns_token` | Required | APNs binding persistence and Redis sync; client guidance in section27 |
+| GET | `/prekey_inventory` | Required | Available prekey inventory for an owned device; section28 |
 | POST | /get_email_verification_code | Not required | Request a registration email code |
 | POST | `/register_by_email` | Not required | Register with email and password |
 | GET | /check_registration_availability | Not required | Check email or username occupancy |
@@ -2177,3 +2178,72 @@ Example: initially alert=A and voip=A. B alert registration yields alert=B(activ
 | Permission disabled/VoIP invalidation | Update local state; server-side active disable reporting is still pending |
 
 Client serialization reduces races but does not provide strict account-switch isolation: request version checks, durable recovery and logout unbinding are still missing. Acceptance must cover separate channels, unchanged-token switching, token rotation, in-flight A requests, Redis failure returning200/false, logout without replacement, lost installation credentials and wrong environments. Test actual delivery separately.
+
+## 28. Query available prekeys for an owned device
+
+### 28.1 Request
+
+```http
+GET /prekey_inventory
+Authorization: Bearer ACCESS_TOKEN
+deviceID: 22222222-2222-4222-8222-222222222222
+```
+
+Protected GET, no request body. Use an Access Token from completed account/device authentication, not a login_ticket. deviceID is the current account's business-device UUID, not an installation ID. Header names are case-insensitive; the value must be a36-character hyphenated non-nil UUID. Case-variant duplicates visible to the Handler are rejected. The authenticated user is supplied by Router, never by a body field.
+
+Chain: protected main route → UserHandler::getPrekeyNumber → UserService::getPrekeyNumber → UserRepository::getPrekeyNumber.
+
+### 28.2 Success
+
+HTTP200, Content-Type: application/json, Cache-Control: no-store.
+
+```json
+{
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "available_count": 6
+}
+```
+
+Nonnegative integer counting only this device's state='available' rows in app.device_one_time_prekeys. Claimed keys and other devices are excluded. An authorized device with no available keys returns200/count0, not404.
+
+One SQL statement checks ownership, active device and active account and computes the count. It does not claim, reserve, lock, modify or return keys, or automatically generate replacements. Inventory is a snapshot: concurrent claims can change it immediately. Rows still visible as available but temporarily locked by another transaction may be counted; a positive count does not guarantee immediate claim success.
+
+### 28.3 Errors
+
+Common error.code/message envelope:
+
+| HTTP | error.code | Condition |
+|---|---|---|
+| 401 | invalid_access_token / access_token_expired | Router authentication failure |
+| 400 | unexpected_request_body | Nonempty GET body |
+| 400 | missing_device_id | Missing deviceID header |
+| 400 | invalid_device_id | Empty, malformed or nil UUID |
+| 400 | duplicate_device_id | Case-variant duplicate headers visible to Handler |
+| 403 | device_unavailable | Missing, foreign or inactive device, or inactive account; reasons intentionally combined |
+| 503 | database_unavailable | Database connection failure |
+| 500 | prekey_inventory_failed | Other query/conversion error |
+
+Handler responses use no-store; earlier Router failures retain existing headers. Invalid request syntax does not query the database.
+
+### 28.4 Client replenishment
+
+1. After account/device authentication, query using the owned device ID. Refresh as appropriate on foregrounding or new-session establishment; do not continuously poll.
+2. A suggested client policy is replenishing to30 when fewer than10 remain; the server does not enforce these thresholds.
+3. Generate fresh IDs/keypairs and securely save private keys locally before uploading public keys through POST /upload_one_time_prekeys.
+4. Existing upload accepts1–10 keys per batch. Serialize batches and coordinate per-device generators to avoid duplicate IDs.
+5. Count6 implies a suggested24 replacements:10+10+4. Concurrent claims mean a later inventory need not equal30 exactly.
+6. Upload409 prekey_already_exists rolls back the whole batch. A timeout is ambiguous; reconcile before retrying and never discard private keys whose public halves may have committed.
+7. On account switching, stop old-account replenishment tasks and use the new account/device credentials. Never reuse A's device identity/private keys as B's.
+
+This endpoint does not fix duplicate claims, wrong target devices or temporarily locked stock.
+
+### 28.5 Ubuntu example
+
+```bash
+curl -i --max-time 10 \
+  'https://aittelegramapi.uk/prekey_inventory' \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H "deviceID: $DEVICE_ID"
+```
+
+No schema migration is needed. The application database role needs SELECT on existing users/user_devices/device_one_time_prekeys. Twenty isolated boundary checks used simulated database/UUID dependencies; full Linux/live database/mobile acceptance remains outstanding.

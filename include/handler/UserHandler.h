@@ -32,6 +32,7 @@ public:
     explicit UserHandler(UserService& userService,RegisterService& registerService,
         LoginService& loginService,KeyService& keyService,WebSocketPool& webSocketPool, LoginTicketService& tickets,
         EmailVerificationService& emailVerificationService, ApnsService& apnsService);
+    HttpResponse getPrekeyNumber(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
     HttpResponse getUser(const HttpRequest& request);
     HttpResponse Register(const HttpRequest& request);
     HttpResponse LoginByEmail(const HttpRequest& request);

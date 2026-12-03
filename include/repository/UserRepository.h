@@ -4,6 +4,8 @@
 
 #ifndef CPP_BACKEND_SERVER_USERREPOSITORY_H
 #define CPP_BACKEND_SERVER_USERREPOSITORY_H
+#include <cstdint>
+#include <optional>
 #include <boost/uuid/uuid.hpp>
 
 #include <optional>
@@ -94,6 +96,10 @@ public:
     GetVerificationEmailCodeResponse createEmailCodeRecord(const std::string& email, const std::string& code_digest_hex);
     bool checkEmailAvaliability(const std::string &register_info);
     bool checkUsernameAvaliability(const std::string &register_info);
+
+    // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
+    std::optional<std::uint64_t> getPrekeyNumber(const boost::uuids::uuid& user_id,
+        const boost::uuids::uuid& device_id);
 
 private:
     DatabasePool &databasePool_;

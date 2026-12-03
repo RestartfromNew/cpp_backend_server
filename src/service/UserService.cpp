@@ -212,3 +212,10 @@ void UserService::setAvatarChangedHandler(AvatarChanged handler) {
 std::optional<std::string> UserService::getAvatarByID(const boost::uuids::uuid& avatar_id, const boost::uuids::uuid& my_uuid) {
     return repository_.getAvatarById(avatar_id, my_uuid);
 }
+
+std::optional<std::uint64_t> UserService::getPrekeyNumber(
+    const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
+    backend::logging::Scope operationLog{"UserService", "getPrekeyNumber"};
+    if (user_id.is_nil() || device_id.is_nil()) return std::nullopt;
+    return repository_.getPrekeyNumber(user_id, device_id);
+}
