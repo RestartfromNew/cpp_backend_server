@@ -9,9 +9,11 @@
 #include "service/LoginTicketService.h"
 #include "service/EmailVerificationService.h"
 #include "service/ApnsService.h"
+#include "domain/ApnsBindingRequest.h"
 #include <regex>
 #include "nlohmann/json.hpp"
 #include <boost/uuid/string_generator.hpp>
+#include <boost/uuid/uuid_io.hpp>
 #include <algorithm>
 #include <optional>
 #include <string_view>
@@ -935,4 +937,117 @@ HttpResponse UserHandler::GetVerificationEmailCode(const HttpRequest& request) {
         return ErrorResponseMaker(HttpStatus::Internal_Server_Error, "verification_code_failed", "Unable to create verification code");
     }
     throw std::logic_error("Unhandled GetVerificationEmailCodeResponse");
+}
+HttpResponse UserHandler::bindingIOStoken(const HttpRequest& request, const boost::uuids::uuid& my_uuid) {
+    backend::logging::Scope operationLog{"UserHandler", "bindingIOStoken"};
+    const auto failure = [](HttpStatus status, std::string_view code, std::string_view message) {
+        auto response = ErrorResponseMaker(status, code, message);
+        response.headers["Cache-Control"] = "no-store";
+        return response;
+    };
+    if (request.body.empty())
+        return failure(HttpStatus::Bad_Request, "missing_request_body", "Request body is required");
+    // 本接口只有短字段，不接收完整消息或任意大 token。
+    if (request.body.size() > 16 * 1024)
+        return failure(HttpStatus::Payload_Too_Large, "request_body_too_large", "Request body exceeds 16 KiB");
+    const auto body = nlohmann::json::parse(request.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object())
+        return failure(HttpStatus::Bad_Request, "invalid_json", "Request body must be a JSON object");
+
+    for (const char* field : {"installation_id", "secret", "device_id", "environment", "push_kind", "token"}) {
+        const auto value = body.find(field);
+        if (value == body.end())
+            return failure(HttpStatus::Bad_Request, std::string{"missing_"} + field,
+                std::string{field} + " is required");
+        if (!value->is_string() || value->get_ref<const std::string&>().empty())
+            return failure(HttpStatus::Bad_Request, std::string{"invalid_"} + field,
+                std::string{field} + " must be a non-empty string");
+    }
+
+    ApnsBindingRequest parsed{};
+    parsed.user_id = my_uuid;
+    const auto parseUuid = [&](const char* field, boost::uuids::uuid& output) {
+        const auto& text = body.at(field).get_ref<const std::string&>();
+        if (text.size() != 36 || text[8] != '-' || text[13] != '-' ||
+            text[18] != '-' || text[23] != '-') return false;
+        try {
+            output = boost::uuids::string_generator{}(text);
+            return !output.is_nil();
+        } catch (const std::exception&) {
+            return false;
+        }
+    };
+    if (!parseUuid("installation_id", parsed.installation_id))
+        return failure(HttpStatus::Bad_Request, "invalid_installation_id", "installation_id must be a non-nil UUID");
+    if (!parseUuid("device_id", parsed.device_id))
+        return failure(HttpStatus::Bad_Request, "invalid_device_id", "device_id must be a non-nil UUID");
+
+    const auto& secret = body.at("secret").get_ref<const std::string&>();
+    if (secret.size() != 64 || secret.find_first_not_of("0123456789abcdef") != std::string::npos)
+        return failure(HttpStatus::Bad_Request, "invalid_secret", "secret must contain 64 lowercase hexadecimal characters");
+    parsed.secret = secret; // 不 trim、不转换大小写，后续按原文验证摘要。
+
+    const auto& environment = body.at("environment").get_ref<const std::string&>();
+    if (environment == "sandbox") parsed.environment = Environment::sandbox;
+    else if (environment == "production") parsed.environment = Environment::production;
+    else return failure(HttpStatus::Bad_Request, "invalid_environment", "environment must be sandbox or production");
+
+    const auto& kind = body.at("push_kind").get_ref<const std::string&>();
+    if (kind == "alert") parsed.push_kind = PushKind::alert;
+    else if (kind == "voip") parsed.push_kind = PushKind::voip;
+    else return failure(HttpStatus::Bad_Request, "invalid_push_kind", "push_kind must be alert or voip");
+
+    const auto& token = body.at("token").get_ref<const std::string&>();
+    if (token.size() > 1024 || token.size() % 2 != 0 ||
+        token.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        return failure(HttpStatus::Bad_Request, "invalid_token", "token must be even-length hexadecimal text within 1024 characters");
+    parsed.token = token;
+    std::transform(parsed.token.begin(), parsed.token.end(), parsed.token.begin(), [](char ch) {
+        return ch >= 'A' && ch <= 'F' ? static_cast<char>(ch - 'A' + 'a') : ch;
+    });
+
+    try {
+        const auto result = apnsService_.bindIOSToken(parsed);
+        switch (result.status) {
+            case ApnsBindingStatus::InvalidInstallation:
+                return failure(HttpStatus::Forbidden, "invalid_installation_credentials", "Installation credentials are invalid");
+            case ApnsBindingStatus::InstallationRevoked:
+                return failure(HttpStatus::Forbidden, "installation_revoked", "Installation is revoked");
+            case ApnsBindingStatus::DeviceUnavailable:
+                return failure(HttpStatus::Forbidden, "device_unavailable", "An active device belonging to the user is required");
+            case ApnsBindingStatus::TokenConflict:
+                return failure(HttpStatus::Conflict, "push_token_conflict", "Push token is already assigned to another installation");
+            case ApnsBindingStatus::Success: break;
+        }
+        if (!result.write) throw std::logic_error("Missing committed binding result");
+        const auto& write = *result.write;
+        const auto& binding = write.binding;
+        HttpResponse response;
+        response.status = HttpStatus::Ok; // 数据库创建/更新成功统一200，缓存结果单独返回。
+        response.headers["Content-Type"] = "application/json";
+        response.headers["Cache-Control"] = "no-store";
+        response.body = nlohmann::json{
+            {"installation_id", boost::uuids::to_string(binding.installation_id)},
+            {"binding_id", boost::uuids::to_string(binding.binding_id)},
+            {"device_id", boost::uuids::to_string(binding.device_id)},
+            {"environment", binding.environment == Environment::sandbox ? "sandbox" : "production"},
+            {"push_kind", binding.push_kind == PushKind::alert ? "alert" : "voip"},
+            {"state", "active"}, {"revision", binding.revision},
+            {"updated_at", std::chrono::duration_cast<std::chrono::seconds>(binding.updated_at.time_since_epoch()).count()},
+            {"created", write.created}, {"changed", write.changed}, {"redis_synced", write.redis_synced}
+        }.dump();
+        return response;
+    } catch (const DatabaseError& error) {
+        if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08"))
+            return failure(HttpStatus::Service_Unavailable, "database_unavailable", "Service temporarily unavailable");
+        if (error.code() == "40001" || error.code() == "40P01")
+            return failure(HttpStatus::Service_Unavailable, "retry_later", "Please retry later");
+        if (error.code() == "23505")
+            return failure(HttpStatus::Conflict, "binding_conflict", "Binding conflicts with another registration");
+        return failure(HttpStatus::Internal_Server_Error, "apns_binding_failed", "Unable to save APNs binding");
+    } catch (const std::invalid_argument&) {
+        return failure(HttpStatus::Bad_Request, "invalid_request", "Invalid push binding parameters");
+    } catch (const std::exception&) {
+        return failure(HttpStatus::Internal_Server_Error, "apns_binding_failed", "Unable to save APNs binding");
+    }
 }

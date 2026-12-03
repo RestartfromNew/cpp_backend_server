@@ -49,6 +49,7 @@ public:
     HttpResponse uploadAvatar(const HttpRequest& request,const boost::uuids::uuid& my_uuid);
     HttpResponse register_installation_id(const HttpRequest& request);
     HttpResponse get_avatar(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
+    HttpResponse bindingIOStoken(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
 
 
 private:

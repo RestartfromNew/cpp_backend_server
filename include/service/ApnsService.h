@@ -14,17 +14,25 @@
 #include <openssl/pem.h>
 
 #include "common/Logger.h"
+#include "databases/RedisClient.h"
 #include "domain/Installation.h"
+#include "domain/ApnsBindingRequest.h"
+#include "domain/ApnsBindingResult.h"
 #include "repository/ApnsRepository.h"
+#include <boost/uuid/uuid.hpp>
+#include <boost/uuid/uuid_io.hpp>
+
 
 class ApnsService {
 public:
-    explicit ApnsService(ApnsRepository& repository);
+    explicit ApnsService(ApnsRepository& repository, RedisClient& redis_client);
     InstallationCredentials registerInstallation();
+    ApnsBindingResult bindIOSToken(const ApnsBindingRequest& request);
     
 
 private:
     ApnsRepository& repository_;
+    RedisClient& redis_client_; // 借用 main 中的客户端，不复制、不负责销毁。
     std::string team_id_;
     std::string key_id_;
     std::string bundle_id_;

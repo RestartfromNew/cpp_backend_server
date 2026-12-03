@@ -12,7 +12,8 @@
 - `ApnsService` 已读取 APNs 环境变量并通过 OpenSSL 加载私钥，具有成功与失败日志。
 - 用户已通过独立 Python 脚本验证 VoIP 推送接收。该结果不代表普通消息通知或 C++ 推送发送链路已完成。
 - 已接入公开的 `POST /register_installation`：Handler → ApnsService → ApnsRepository → `app.installations`，main 已完成依赖注入。表需按 SQL 在目标数据库单独创建并授权，程序不自动迁移。
-- 推送绑定、Redis 状态协调和推送队列仍是待实施设计；本文其他建议接口及 Key 不代表已上线能力。
+- 已接入受保护的 `POST /binding_apns_token`：Handler → ApnsService → ApnsRepository事务 → app.push_bindings。验证secret、账号及设备，保存绑定并刷新last_seen，见第5.1节。部署需执行database/migrations/006_push_bindings.sql。
+- Redis状态协调、持久化outbox及推送队列仍是待实施设计；本文其他建议接口及Key不代表已上线能力。当前响应通过redis_synced表示受影响Hash和暂停处理是否完成，未实现完整发送。
 
 第一版先实现普通聊天消息提醒。普通通知与 VoIP 分别登记 token、分别发送；未来共用安装身份和账号切换规则。
 
@@ -128,7 +129,7 @@ PRIMARY KEY (installation_id, environment, push_kind)
 ```json
 {
   "installation_id": "安装UUID",
-  "installation_secret": "安装凭据",
+  "secret": "安装凭据，即登记响应中的installation_secret",
   "device_id": "当前业务设备UUID",
   "environment": "sandbox",
   "push_kind": "alert",
@@ -151,7 +152,38 @@ PRIMARY KEY (installation_id, environment, push_kind)
 
 重试相同请求不得反复切换授权编号。处理迟到登记请求时，不能仅验证账号和 secret 后盲目覆盖；需要请求去重和预期版本检查。Redis 不存在不是创建或覆盖授权。
 
+### 5.1 当前落库接口：POST /binding_apns_token
+
+请求六字段及响应见[API第27节](backend-api.md#27-apns-token绑定)。user_id来自登录认证，secret由Service按原文计算SHA-256，Repository恒定时间比较摘要。Repository事务锁定安装行，确认安装active，验证设备归属及账号/设备active，检查token冲突，锁定已有绑定后才允许修改。
+
+同安装、环境和渠道存在记录则更新，否则创建；数据库提交成功统一返回200，created字段区分新建和更新；后续缓存失败返回200且redis_synced=false。每次成功登记递增安装revision并刷新last_seen_at，包括资料完全相同的重复请求。重复请求保留binding_id；token、归属或授权状态变化时更换binding_id。切号会把该安装下旧账号/设备的其他活跃渠道一起disabled。绑定写入、停用、revision和last_seen在一个事务内提交或回滚。
+
+主键为(installation_id,environment,push_kind)，另有同环境/渠道active token唯一索引。安装行锁协调同安装多进程登记，投递地址事务锁及唯一索引处理跨安装竞争。冲突返回409，不自动抢占其他安装的token。
+
+**当前已接入Redis基础同步。** 通过Lua检查操作编号、版本并写入Hash，设置300秒TTL；提交后的缓存失败不改变数据库成功结果。请求预期revision、幂等校验尚未实现；锁能串行化，但无法识别后来到达的旧账号登记请求。后续补充这些协议字段后才能满足第5节完整并发设计。
+
+### 5.2 学习用Redis TODO入口
+
+入口位于src/service/ApnsService.cpp的bindIOSToken。Repository通过before_write回调提供“已验证并加锁、还未写库”的暂停时机；回调由Service实现，Repository不依赖Redis。
+
+| 标记 | 时机及后续职责 |
+|---|---|
+| APNS-REDIS-PAUSE | 事务内验证通过、修改前；建立有operation_id的updating门禁，切号覆盖整个安装；失败应抛异常中止事务 |
+| APNS-REDIS-CREATE | 事务已提交且新建渠道；用数据库返回值发布版本化快照和设备索引 |
+| APNS-REDIS-UPDATE | 事务已提交且更新/重复登记；按revision更新快照，重复登记保留binding_id |
+| APNS-REDIS-DISABLE | 发布disabled_bindings并清理旧用户索引，只发布各渠道最终状态 |
+| APNS-REDIS-RESUME | 全部渠道及索引同步后，解除属于本操作的门禁 |
+| APNS-REDIS-RETRY | 提交后同步失败；保持暂停，通过持久化事件重试，不能假称数据库回滚 |
+| APNS-REDIS-RECOVER | 失败/提交结果不确定；按operation_id回查权威库，不能盲目恢复旧缓存 |
+| APNS-REDIS-OUTBOX | Repository事务中持久化同步事件，解决提交后进程崩溃导致事件丢失；表和消费者均未实现 |
+
+PAUSE、版本化Hash发布、DISABLE和RESUME已实现；上表中的索引、RETRY、RECOVER和OUTBOX仍未完成。完全相同的重复登记不走事务内PAUSE回调，但提交后也会取得暂停标记再发布。普通/停用Hash均300秒TTL，每次发布刷新；暂停标记不自动过期。Redis操作使用启动配置中的超时。隔离验证使用模拟依赖，完整Linux及真实数据库/Redis联调待验收。
+
+客户端详细规则见[API第27.6—27.10节](backend-api.md#276-ios端应分别管理哪些信息)。同一安装保留凭据，切号后使用新账号的认证和业务设备分别登记alert、voip，按安装串行化并废弃旧账号重试。当前没有独立解绑及token失效上报接口，退出本地账号不会自动禁用数据库绑定。
+
 ## 6. 账号、设备和 token 的生命周期
+
+本节是完整目标设计；退出解绑、安装撤销联动、APNs失效反馈及后台回收等未全部实现。当前可调用能力以第5.1节和API第27节为准。
 
 | 事件 | 安装记录 | 推送绑定 | binding_id |
 |---|---|---|---|

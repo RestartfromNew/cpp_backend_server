@@ -3,11 +3,16 @@
 // Created by yangb on 2026/9/4.
 //
 
-#include "../../include/databases/RedisClient.h"
-#include "../../include/databases/RedisClient.h"
+#include "databases/RedisClient.h"
 #include <sw/redis++/redis++.h>
+#include <vector>
+#include <stdexcept>
 RedisClient::RedisClient(const sw::redis::ConnectionOptions& options):redisPool_(options){};
 RedisClient::~RedisClient(){};
+
+bool RedisClient::ping() {
+    return redisPool_.ping() == "PONG";
+}
 
 std::optional<std::string>
 RedisClient::get(const std::string& key) {
@@ -31,4 +36,86 @@ bool RedisClient::exists(const std::string& key) {
 bool RedisClient:: remove(const std::string& key) {
     backend::logging::Scope operationLog{"RedisClient", "remove"};
     return redisPool_.del(key);
+}
+void RedisClient::setHashField(const std::string& key, const std::string &field,const std::string &value) {
+    backend::logging::Scope operationLog{"RedisClient", "setOneHashField"};
+    redisPool_.hset(key,field,value);
+}
+void RedisClient::setHash(const std::string& key, const std::unordered_map<std::string,std::string> &hash) {
+    backend::logging::Scope operationLog{"RedisClient", "setHash"};
+    redisPool_.hmset(key,hash.begin(),hash.end());
+}
+bool RedisClient::setIfAbsent(const std::string& key,const std::string& value) {
+    backend::logging::Scope operationLog{"RedisClient", "setIfAbsent"};
+    return redisPool_.set(
+       key,
+       value,
+       std::chrono::milliseconds{0}, // 不设置过期时间
+       sw::redis::UpdateType::NOT_EXIST
+   );
+}
+sw::redis::OptionalString RedisClient::get(std::string_view key) {
+    backend::logging::Scope operationLog{"RedisClient", "get"};
+    auto val = redisPool_.get(key);
+    return val;
+}
+bool RedisClient::removeIfValueMatches(const std::string& key,const std::string& expected) {
+    backend::logging::Scope operationLog{"RedisClient", "removeIfValueMatches"};
+    {
+        const std::string script = R"lua(
+        local current = redis.call('GET', KEYS[1])
+
+        if current == ARGV[1] then
+            return redis.call('DEL', KEYS[1])
+        end
+
+        return 0
+    )lua";
+
+        const auto result = redisPool_.eval<long long>(
+            script,
+            {key},       // KEYS[1]
+            {expected}   // ARGV[1]
+        );
+
+        return result == 1;
+    }
+}
+// 暂停检查、版本比较、Hash写入和TTL设置在Redis的一次脚本执行中完成。
+bool RedisClient::publishHashIfCurrent(const std::string& key, const std::string& pause_key,
+    const std::string& operation_id,
+    const std::unordered_map<std::string, std::string>& fields, std::chrono::seconds ttl) {
+    backend::logging::Scope operationLog{"RedisClient", "publishHashIfCurrent"};
+    const auto revision = fields.find("revision");
+    const auto valid_revision = [](const std::string& value) {
+        return !value.empty() && value[0] >= '1' && value[0] <= '9' &&
+            value.size() <= 19 && value.find_first_not_of("0123456789") == std::string::npos;
+    };
+    if (key.empty() || pause_key.empty() || key == pause_key || operation_id.empty() ||
+        ttl.count() <= 0 || ttl.count() > 86400 || revision == fields.end() ||
+        !valid_revision(revision->second) || fields.size() > 64)
+        throw std::invalid_argument("Invalid versioned cache publication");
+    std::vector<std::string> keys{pause_key, key};
+    std::vector<std::string> args{operation_id, revision->second, std::to_string(ttl.count())};
+    for (const auto& [field, value] : fields) {
+        args.push_back(field);
+        args.push_back(value);
+    }
+    const std::string script = R"lua(
+        -- KEYS: 暂停key、绑定Hash。ARGV: 操作编号、版本、TTL、后续字段和值。
+        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        local current = redis.call('HGET', KEYS[2], 'revision')
+        if current then
+            if not string.match(current, '^[1-9][0-9]*$') or #current > 19 then return 0 end
+            -- 版本按十进制字符串比较，避免BIGINT转Lua浮点数时丢失精度。
+            if #current > #ARGV[2] or (#current == #ARGV[2] and current > ARGV[2]) then
+                return 0
+            end
+        end
+        -- 所有检查通过才开始写；HSET支持一次写入多组字段。
+        redis.call('HSET', KEYS[2], unpack(ARGV, 4))
+        redis.call('EXPIRE', KEYS[2], ARGV[3])
+        return 1
+    )lua";
+    return redisPool_.eval<long long>(script, keys.begin(), keys.end(), args.begin(), args.end()) == 1;
 }

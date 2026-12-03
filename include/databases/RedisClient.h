@@ -5,6 +5,11 @@
 #ifndef CPP_BACKEND_SERVER_REDISCLIENT_H
 #define CPP_BACKEND_SERVER_REDISCLIENT_H
 #include <sw/redis++/redis++.h>
+#include <chrono>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 /**
  * @brief Manages a Redis server
@@ -34,11 +39,24 @@ class RedisClient {
     RedisClient(RedisClient&&) = delete;
     RedisClient& operator=(RedisClient&&) = delete;
 
+    // 检查暂停标记属于本次操作、缓存版本不更新后，原子写Hash并设置TTL。
+    // 被其他操作或新版本拒绝返回false；参数/Redis错误抛异常。
+    bool publishHashIfCurrent(const std::string& key, const std::string& pause_key,
+        const std::string& operation_id,
+        const std::unordered_map<std::string, std::string>& fields,
+        std::chrono::seconds ttl);
+    bool ping();
     std::optional<std::string> get(const std::string& key);
     void set(const std::string& key, const std::string& value);
     void set(const std::string& key, const std::string& value,std::chrono::seconds ttl);
     bool remove(const std::string& key);
     bool exists(const std::string& key);
+    sw::redis::OptionalString get(std::string_view key);
+    void setHash(const std::string& key, const std::unordered_map<std::string,std::string> &hash);
+    void setHashField(const std::string& key, const std::string &field,const std::string &value);
+    // key不存在才写入：成功返回true，已存在返回false；连接错误抛异常。
+    bool setIfAbsent(const std::string& key,const std::string& value);
+    bool removeIfValueMatches(const std::string& key,const std::string& expected);
 };
 
 

@@ -26,6 +26,7 @@
 #include "http/AuthMiddleWare.h"
 #include "repository/RefreshTokenRepository.h"
 #include "databases/DatabasePool.h"
+#include "databases/RedisClient.h"
 #include "server/ThreadPool.h"
 #include <cerrno>
 #include <csignal>
@@ -50,6 +51,10 @@
 #include <atomic>
 #include <memory>
 #include <thread>
+#include <charconv>
+#include <chrono>
+#include <limits>
+#include <string_view>
 namespace {
 // 生命周期覆盖全部后台线程和 SMTP 句柄。
 class CurlRuntime {
@@ -124,6 +129,45 @@ int main()
         if (!databasePool.init(databaseUrl, config)) {
             throw std::runtime_error("Concurrent pool initialization failed");
         }
+        // Redis 在业务组件之前创建，保持到各业务线程退出后再析构。
+        auto redis_client = [] {
+            try {
+                sw::redis::ConnectionOptions options;
+                if (const char* host = std::getenv("REDIS_HOST"); host && *host)
+                    options.host = host;
+                else
+                    options.host = "127.0.0.1";
+                const auto readNumber = [](const char* name, int fallback, int minimum, int maximum) {
+                    const char* raw = std::getenv(name);
+                    if (!raw || !*raw) return fallback;
+                    const std::string_view text{raw};
+                    int value = 0;
+                    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
+                    if (error != std::errc{} || end != text.data() + text.size() ||
+                        value < minimum || value > maximum)
+                        throw std::invalid_argument(std::string{"Invalid Redis configuration: "} + name);
+                    return value;
+                };
+                options.port = readNumber("REDIS_PORT", 6379, 1, 65535);
+                options.db = readNumber("REDIS_DB", 0, 0, std::numeric_limits<int>::max());
+                if (const char* user = std::getenv("REDIS_USERNAME"); user && *user)
+                    options.user = user;
+                if (const char* password = std::getenv("REDIS_PASSWORD"); password && *password)
+                    options.password = password;
+                options.connect_timeout = std::chrono::milliseconds{2000};
+                options.socket_timeout = std::chrono::milliseconds{2000};
+                auto client = std::make_unique<RedisClient>(options);
+                // redis++ 按需建立连接，构造完成不代表服务可访问，必须主动 PING。
+                if (!client->ping()) throw std::runtime_error("Unexpected Redis PING reply");
+                backend::logging::Logger::write(backend::logging::Level::Info, "RedisClient", "redis_connected");
+                return client;
+            } catch (const std::exception&) {
+                // 不记录底层异常文本，避免认证或连接诊断意外包含凭据。
+                backend::logging::Logger::write(backend::logging::Level::Error, "RedisClient", "redis_init_failed");
+                throw std::runtime_error("Redis initialization failed; check configuration, credentials and availability");
+            }
+        }();
+
         UserRepository userRepository{databasePool};
         RefreshTokenRepository refreshTokenRepository{databasePool};
         RefreshTokenService refreshTokenService{refreshTokenRepository};
@@ -153,7 +197,7 @@ int main()
         FileRepository file_repository{databasePool};
         FileService file_service{file_repository};
         ApnsRepository apns_repository{databasePool};
-        ApnsService apns_service{apns_repository};
+        ApnsService apns_service{apns_repository, *redis_client};
 
         CallRepository call_repository{databasePool};
         CallService call_service{call_repository};
@@ -288,6 +332,15 @@ int main()
               return response;
           }
            );
+        router.addProtectedRoute(
+          HttpMethod::POST,
+         "/binding_apns_token",
+         [&userHandler](const HttpRequest& request,const boost::uuids::uuid& uuid)->HttpResponse {
+             HttpResponse response =userHandler.bindingIOStoken(request,uuid);
+             response.headers["Content-Type"] ="application/json";
+             return response;
+         }
+          );
         router.addRoute(
             HttpMethod::POST,
             "/register_by_email",

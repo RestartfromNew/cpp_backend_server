@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-11-08.
+Last updated: 2026-12-02 (APNs binding responses, Redis TTL and iOS token/account-switch guidance).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -43,6 +43,7 @@ Let the client calculate `Content-Length`. For ordinary protected routes, use `a
 
 | Method | Path | Authentication | Current purpose |
 | --- | --- | --- | --- |
+| POST | `/binding_apns_token` | Required | APNs binding persistence and Redis sync; client guidance in section27 |
 | POST | /get_email_verification_code | Not required | Request a registration email code |
 | POST | `/register_by_email` | Not required | Register with email and password |
 | GET | /check_registration_availability | Not required | Check email or username occupancy |
@@ -2009,3 +2010,170 @@ These probes omit attachment fields and should return 400 missing_attachment_id.
 
 This section follows the current source. Linux compilation and real-device end-to-end acceptance remain to be confirmed in the deployment environment.
 Apply database/migrations/005_registration_names.sql before deployment to allow hyphens in usernames. Display names count Unicode code points; a combined emoji can contain multiple code points. Case and symbols are preserved. Usernames exclude spaces and non-ASCII characters. Alice-01 is stored as alice-01 on registration. Existing usernames are preserved. The display-name constraint uses NOT VALID to retain historical values while enforcing the rule on subsequent writes.
+
+## 27. APNs token binding
+
+### 27.1 Endpoint and implementation scope
+
+`POST /binding_apns_token`, with `Authorization: Bearer ACCESS_TOKEN` and `Content-Type: application/json`.
+
+Handler parses the request, ApnsService computes the installation secret digest and coordinates the operation, and ApnsRepository verifies credentials and saves bindings in one transaction. The authenticated user UUID overrides any body.user_id. Apply `database/migrations/006_push_bindings.sql` as a database administrator before deployment; the existing app.installations table is required.
+
+### 27.2 Request
+
+```json
+{
+  "installation_id": "22222222-2222-4222-8222-222222222222",
+  "secret": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "device_id": "33333333-3333-4333-8333-333333333333",
+  "environment": "sandbox",
+  "push_kind": "alert",
+  "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+```
+
+All values are illustrative. Obtain installation_id and installation_secret from POST /register_installation; submit the latter under the field name **secret** here.
+
+| Field | Type | Validation |
+|---|---|---|
+| installation_id | Required string | 36-character hyphenated, non-nil UUID |
+| secret | Required string | Exactly 64 lowercase hexadecimal characters; preserved without trimming or case conversion |
+| device_id | Required string | 36-character hyphenated, non-nil UUID; must belong to the authenticated user and be active |
+| environment | Required string | Exactly `sandbox` or `production` |
+| push_kind | Required string | Exactly `alert` or `voip` |
+| token | Required string | Nonempty even-length hexadecimal text, at most 1024 characters; uppercase accepted and normalized to lowercase |
+
+The body must be a JSON object and no larger than 16384 bytes. Token spaces, angle brackets and Base64 are rejected. Extra fields are ignored; binding_id, revision and idempotency fields are not currently parsed. Use a regular APNs token for alert and a PushKit token for voip. Format validation does not establish token ownership or its actual environment/channel.
+
+### 27.3 Successful response
+
+**Creation, updates and repeated registrations all return HTTP 200 after the database transaction commits.** Use created to distinguish insertion from update.
+
+```json
+{"installation_id":"22222222-2222-4222-8222-222222222222","binding_id":"44444444-4444-4444-8444-444444444444","device_id":"33333333-3333-4333-8333-333333333333","environment":"sandbox","push_kind":"alert","state":"active","revision":1,"updated_at":1796086800,"created":true,"changed":true,"redis_synced":false}
+```
+
+updated_at is Unix seconds. HTTP200 confirms a committed database operation, including when subsequent Redis synchronization fails. Neither secret nor token is echoed.
+
+| Field | Client interpretation |
+|---|---|
+| created | New database channel row versus existing row |
+| changed | Authorization data changed; false may still advance revision and timestamps |
+| binding_id | Server-selected authorization ID; save it, do not generate it locally |
+| revision | Server version; read-only, not a supported request parameter |
+| redis_synced | true: affected binding Hashes synchronized and operation pause released; false: database committed, cache completion unconfirmed |
+
+true is not an APNs delivery receipt or evidence that user/device indexes and C++ delivery have been implemented. On false, retain database success and mark cache synchronization pending; do not create another installation, undo login or retry indefinitely. Durable recovery is pending; use server investigation or bounded foreground resubmission of current data.
+
+The key is (installation_id, environment, push_kind). Exact repetitions retain binding_id and return changed=false; each accepted registration still advances installation revision and refreshes last_seen_at and binding timestamps. Token replacement, ownership changes or reactivation generate a new binding_id. Switching accounts/devices disables other active channels owned by the previous account/device in the same installation; clients must register each required channel again.
+
+### 27.4 Errors and limitations
+
+| HTTP | error.code | Condition |
+|---|---|---|
+| 401 | invalid_access_token / access_token_expired | Router authentication failure |
+| 400 | missing_request_body / invalid_json | Missing body or invalid JSON object |
+| 413 | request_body_too_large | Body exceeds 16384 bytes |
+| 400 | missing_FIELD / invalid_FIELD | Required field missing, wrong type or invalid format |
+| 403 | invalid_installation_credentials | Unknown installation or wrong secret |
+| 403 | installation_revoked | Installation revoked |
+| 403 | device_unavailable | Device/account inactive or device not owned by authenticated user |
+| 409 | push_token_conflict | Token active under another installation for this environment/channel |
+| 409 | binding_conflict | Database uniqueness conflict |
+| 503 | database_unavailable / retry_later | Connection failure or retryable transaction conflict |
+| 400 | invalid_request | Service parameter validation failed |
+| 500 | apns_binding_failed | Pre-commit failures, including pause acquisition; post-commit Redis errors instead return200 with redis_synced=false |
+
+Handler responses use Cache-Control: no-store. Router authentication responses retain their existing headers. Denied credentials do not refresh last_seen_at. Transaction errors roll back binding, revision and last_seen changes together.
+
+Implemented: installation-level pause, Lua operation-ID/revision checks and Hash writes, TTL, disabled-channel synchronization and owner-checked pause release. Active and disabled Hashes expire after300 seconds, refreshed on successful publication. Expiration removes cache only, not database bindings; clients must not register every300 seconds. A future reader must fall back to the database on a miss. Pause markers do not auto-expire.
+
+Pending: durable outbox/recovery, user/device indexes, standalone unbinding, APNs invalidation feedback and full delivery. Redis pause failure before commit still prevents persistence. Request version/idempotency checks are pending: a late old-account request can change database ownership. Client serialization reduces risk but does not replace a server protocol. Current multi-key Lua targets standalone Redis; Cluster requires a consistent hash-slot key design first.
+
+Verification uses simulated dependencies; full Linux compilation and live PostgreSQL/Redis/iPhone acceptance remain outstanding.
+
+### 27.5 Ubuntu example
+
+```bash
+curl -i -X POST 'https://aittelegramapi.uk/binding_apns_token' \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @binding-request.json
+```
+
+Use the request format above and protect the file containing credentials. Refresh the login token on authentication expiry. Do not treat redis_synced=false as confirmation that notification delivery is ready.
+
+### 27.6 Client-managed identities and tokens
+
+| Item | Source and lifecycle |
+|---|---|
+| installation_id + installation_secret | POST /register_installation; persist together in Keychain, retain across account switches. Not login credentials |
+| Access/Refresh Tokens | Current account authentication; never reuse A credentials for B |
+| device_id | Active business device registered/verified for the current account; A's ID cannot simply become B's |
+| Regular APNs token | System registration callback; push_kind=alert |
+| PushKit VoIP token | PushKit credentials callback; push_kind=voip |
+| environment | Actual signed APNs environment: development maps to sandbox, production maps to production; unrelated to the backend deployment name |
+| Binding response state | Track per current account/device/environment/channel; discard old-account local success markers on switching |
+
+An Apple token is a delivery address, not an account identity. It may remain unchanged across account switches; B must still register it. Do not use it as a user, business-device or installation ID.
+
+Register with Apple on each launch and obtain the current regular token from the system rather than treating a persisted token as authoritative. The current process may retain the latest callback value while waiting for login. Persist installation credentials securely; do not confuse them with Apple tokens. [Apple registration documentation](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)
+
+Do not mix Bundle IDs, environments or alert/VoIP tokens. Inspect the actual signed aps-environment entitlement instead of relying only on DEBUG. [Apple environment entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+
+### 27.7 Apple callbacks and encoding
+
+Regular notifications: call UIApplication.registerForRemoteNotifications and handle application(_:didRegisterForRemoteNotificationsWithDeviceToken:). Encode the Data bytes as lowercase hex:
+
+```swift
+let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+// Hand to the current-process binding coordinator with push_kind=alert.
+```
+
+Manage alert/sound/badge authorization via UNUserNotificationCenter. Receiving a token or successfully binding does not prove alert permission is granted.
+
+VoIP: configure PKPushRegistry for .voIP; in pushRegistry(_:didUpdate:for:), encode pushCredentials.token the same way and submit push_kind=voip. On didInvalidatePushTokenFor, stop using the old channel token and mark invalidation pending; the server currently has no standalone invalidation/unbind endpoint. Never submit an empty or fabricated replacement. VoIP is for incoming calls, not regular chat alerts. [Apple PushKit documentation](https://developer.apple.com/documentation/pushkit/supporting-pushkit-notifications-in-your-app)
+
+Do not use Data.description, angle brackets or Base64, or assume a fixed byte length. The endpoint permits at most1024 hex characters. Do not log real tokens, secrets or login credentials.
+
+### 27.8 First launch, login and token refresh
+
+1. If installation credentials are missing, obtain and securely persist the pair from POST /register_installation. Do not endlessly create installations after a timeout.
+2. Register Apple channels and await current tokens. Before login, retain callback values only in the current process; do not call the protected binding endpoint.
+3. Finish login and register_device/device_verification, obtaining the current account Access Token and active device_id. A login_ticket alone is insufficient.
+4. When installation credentials, account/device authentication and a channel token are all available, call POST /binding_apns_token.
+5. Submit alert and voip separately and serially for the installation, waiting for each response to avoid pause-marker contention.
+6. On200, save database success; false redis_synced means pending cache confirmation.
+7. Rebind current data on token callbacks, new login and launch after receiving system tokens. Unchanged token bytes do not eliminate the need to bind a new account. Access-token refresh or WebSocket reconnection does not require a new installation.
+
+### 27.9 Switching the same iPhone from account A to B
+
+1. Stop A's binding retries, queued requests and token-update submissions. Increment a local accountGeneration; ignore callbacks/responses belonging to earlier generations.
+2. Where possible, let already submitted A binding requests finish before B proceeds. Cancelling a URLSession request does not guarantee the server stopped processing it.
+3. End A's local session/WebSocket; remove account-specific local binding-success state and related displayed/pending notifications. Retain installation credentials. Reinstalling or changing installation IDs does not unbind A.
+4. Authenticate B and register/verify B's business device. Use B's Access Token and device_id.
+5. Submit the latest current-process alert token using B credentials even if the token equals A's.
+6. After that response, register B's voip token if supported. Retain installation_id/secret, change the account/device authentication and channel-specific token/kind.
+7. The first successful B binding updates its channel and disables other active old-account/device channels in the same installation. Registering alert does not automatically activate B's voip.
+8. Accept only current-generation responses. A single serialized coordinator should use the current identity when dispatching token updates; never revive a queue carrying A credentials.
+
+Example: initially alert=A and voip=A. B alert registration yields alert=B(active), voip=A(disabled). B voip registration then makes both channels B(active). If redis_synced=false, only the database phase is confirmed; old cache cleanup is not guaranteed.
+
+### 27.10 Logout, lost credentials and failures
+
+**No standalone unbind endpoint exists yet.** Clearing local credentials, closing WebSocket or stopping system registration does not disable the persisted binding. If A logs out without B taking over, A's binding may remain active. Do not promise server-side push revocation on local logout. Existing revoke_device is not integrated with this module's cache synchronization and is not a complete APNs unbind flow. Private-notification deployment needs server unbind/revocation and sender authorization checks.
+
+| Situation | Client action |
+|---|---|
+| 200, redis_synced=true | Save database success; Hash synchronization is confirmed, delivery is not |
+| 200, redis_synced=false | Retain success, mark pending; bounded foreground retry/server investigation, no infinite loop |
+| 401 | Refresh only current-generation authentication; never refresh A to replay old requests after switching |
+| 403 installation credentials/revoked | Stop retrying those credentials; recovery is required. New installation registration does not migrate/revoke old bindings |
+| 403 device_unavailable | Correct current-account device registration/verification; do not invent device IDs |
+| 409 push_token_conflict | Active token belongs to another installation; investigate old binding, do not repeatedly create installations |
+| 500/503 | Completion unconfirmed; bounded backoff. A leftover pause may require server recovery |
+| Timeout/disconnection | Database may have committed. Keep the installation and, if still the same account, resubmit current data with bounded retries |
+| No Apple callback token | Await system registration; do not send empty tokens or an old account queue |
+| Permission disabled/VoIP invalidation | Update local state; server-side active disable reporting is still pending |
+
+Client serialization reduces races but does not provide strict account-switch isolation: request version checks, durable recovery and logout unbinding are still missing. Acceptance must cover separate channels, unchanged-token switching, token rotation, in-flight A requests, Redis failure returning200/false, logout without replacement, lost installation credentials and wrong environments. Test actual delivery separately.

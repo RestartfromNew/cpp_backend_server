@@ -132,6 +132,9 @@ add_executable(cpp_backend_server src/main.cpp
         src/repository/ApnsRepository.cpp
         include/repository/ApnsRepository.h
         include/domain/Installation.h
+        include/domain/ApnsBinding.h
+        include/domain/ApnsBindingRequest.h
+        include/domain/ApnsBindingResult.h
 )
 target_include_directories(
         cpp_backend_server

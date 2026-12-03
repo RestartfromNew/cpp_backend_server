@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-11-08。
+更新时间：2026-12-02（更新APNs绑定响应、缓存同步及iOS token和切号接入说明）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -43,6 +43,7 @@ X-User-Email: alice@example.com
 
 | 方法 | 路径 | 认证方式 | 当前用途 |
 | --- | --- | --- | --- |
+| POST | `/binding_apns_token` | 必须 | APNs绑定落库及Redis同步；客户端接入见第27节 |
 | POST | /get_email_verification_code | 不需要 | 申请注册邮箱验证码 |
 | POST | `/register_by_email` | 不需要 | 邮箱密码注册 |
 | GET | /check_registration_availability | 不需要 | 查询邮箱或用户名是否已注册 |
@@ -2137,3 +2138,176 @@ curl -i --max-time 10 https://aittelegramapi.uk/download_file
 
 本节依据当前源码整理。Linux 编译及真实设备端到端验收尚待部署环境确认。
 注册名称规则更新对应 database/migrations/005_registration_names.sql。部署前执行迁移以允许用户名短横线。display_name 长度按 Unicode 码点计算，一个组合表情可能占多个码点；保留用户输入的大小写和符号。用户名不允许空格或非 ASCII 字符，示例 Alice-01 注册后保存为 alice-01，连续符号和首尾符号均可使用。数据库迁移不改写既有用户名；大小写归一化仅应用于新注册。新 display_name 长度约束以 NOT VALID 添加，保留既有长名称，对后续写入生效。
+
+## 27. APNs token绑定
+
+### 27.1 地址与实现范围
+
+`POST /binding_apns_token`，携带 `Authorization: Bearer ACCESS_TOKEN` 和 `Content-Type: application/json`。
+
+Handler解析请求，ApnsService计算安装secret摘要、组织业务，ApnsRepository在一个事务内验证凭据并落库。user_id来自认证参数，body.user_id不能覆盖身份。部署前由数据库管理员执行 `database/migrations/006_push_bindings.sql`，前提是已有app.installations表；程序不自动迁移。
+
+### 27.2 请求
+
+```json
+{
+  "installation_id": "22222222-2222-4222-8222-222222222222",
+  "secret": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "device_id": "33333333-3333-4333-8333-333333333333",
+  "environment": "sandbox",
+  "push_kind": "alert",
+  "token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+}
+```
+
+示例均为占位值，不是真实凭据。先通过POST /register_installation取得安装凭据，保存其installation_id及installation_secret；在本请求中将后者放入名为 **secret** 的字段。
+
+| 字段 | 类型 | 规则 |
+|---|---|---|
+| installation_id | string，必填 | 36字符带连字符UUID，不能全零 |
+| secret | string，必填 | 精确64个小写hex字符，保持原文，不trim、不改大小写 |
+| device_id | string，必填 | 36字符带连字符UUID，不能全零；必须是当前用户的活跃设备 |
+| environment | string，必填 | 精确sandbox或production |
+| push_kind | string，必填 | 精确alert或voip |
+| token | string，必填 | 非空、偶数长度、最多1024字符hex；接受大小写并转成小写；不接受空格、尖括号、Base64 |
+
+请求体上限16384字节，必须是JSON对象。额外字段目前忽略，user_id不能改变认证身份；binding_id、revision或请求幂等字段尚未解析。普通通知使用普通APNs token，voip使用PushKit token，不能混用。当前格式检查不能验证token是否实际属于对应渠道、环境或安装。
+
+### 27.3 成功响应
+
+**创建、更新、重复登记：数据库提交成功后统一返回HTTP 200。** created字段区分是否新建记录。
+
+```json
+{"installation_id":"22222222-2222-4222-8222-222222222222","binding_id":"44444444-4444-4444-8444-444444444444","device_id":"33333333-3333-4333-8333-333333333333","environment":"sandbox","push_kind":"alert","state":"active","revision":1,"updated_at":1796086800,"created":true,"changed":true,"redis_synced":false}
+```
+
+updated_at为Unix秒。200表示数据库已提交；Redis同步失败不再把这次已提交操作变成500。不回显secret或token。
+
+| 响应字段 | 客户端如何理解 |
+|---|---|
+| created | true为数据库新增渠道，false为更新已有渠道 |
+| changed | 绑定授权资料是否变化；false也可能刷新时间和revision |
+| binding_id | 服务端决定的授权编号，客户端保存响应值，不自行生成 |
+| revision | 服务端版本，客户端只读；不需要放回请求 |
+| redis_synced | true表示本次涉及的绑定Hash及停用Hash同步、暂停解除成功；false表示数据库已提交但缓存未确认完成 |
+
+redis_synced=true也不代表Apple接受或手机收到通知，不代表用户/设备查询索引及C++ APNs发送链路已完成。false时保存数据库成功结果并标记缓存待同步，不创建新installation、不撤销登录、不无限重发。当前持久化恢复尚未完成，必要时由服务端排查；后续可在应用前台以有限次数重试最新资料。
+
+主键是(installation_id, environment, push_kind)。相同资料重复登记保留binding_id并返回changed=false，但每次成功登记仍递增installation.revision，刷新last_seen_at及绑定时间。token替换、归属变化、重新启用会生成新binding_id。切换账号或业务设备时，同一安装下归属旧账号/设备的其他active渠道一起停用；客户端需分别重新登记所需渠道。
+
+### 27.4 错误和当前边界
+
+| HTTP | error.code | 条件 |
+|---|---|---|
+| 401 | invalid_access_token / access_token_expired | Router认证失败 |
+| 400 | missing_request_body / invalid_json | 空body或不是合法JSON对象 |
+| 413 | request_body_too_large | body超过16384字节 |
+| 400 | missing_FIELD / invalid_FIELD | 六个必填字段缺失、类型或格式错误 |
+| 403 | invalid_installation_credentials | 安装不存在或secret错误 |
+| 403 | installation_revoked | 安装已撤销 |
+| 403 | device_unavailable | 设备不属于当前用户，或设备/账号未激活 |
+| 409 | push_token_conflict | 同环境、同渠道token已绑定其他安装 |
+| 409 | binding_conflict | 数据库唯一约束冲突 |
+| 503 | database_unavailable / retry_later | 连接故障或可重试事务冲突 |
+| 400 | invalid_request | Service参数校验失败 |
+| 500 | apns_binding_failed | 提交前错误、暂停获取失败等未完成请求；提交后的Redis异常改为200且redis_synced=false |
+
+Handler响应设置Cache-Control: no-store；Router认证响应沿用原有头。凭据错误不会刷新last_seen_at。事务失败时绑定、revision、last_seen修改一起回滚。
+
+当前已实现：安装级暂停标记、Lua原子检查operation_id及revision后写Hash、缓存TTL、同步停用渠道、按操作编号解除暂停。普通及停用Hash均为300秒TTL，每次成功发布刷新；缓存过期不删除数据库绑定，也不要求客户端每300秒刷新。读端缓存未命中应查数据库，不能直接当成无绑定。暂停标记不自动过期。
+
+尚未实现：持久化outbox/后台恢复、用户设备查询索引、独立解绑、APNs失效反馈处理和完整发送链路。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
+
+隔离验证使用模拟数据库和Redis，未完成完整Linux构建、真实PostgreSQL/Redis及iPhone端到端验收。
+
+### 27.5 Ubuntu调用示例
+
+```bash
+curl -i -X POST 'https://aittelegramapi.uk/binding_apns_token' \
+  -H "Authorization: Bearer $ACCESS_TOKEN" \
+  -H 'Content-Type: application/json' \
+  --data-binary @binding-request.json
+```
+
+binding-request.json按上述格式填写并妥善保管。认证过期时先刷新登录凭据。不能把redis_synced=false理解为已具备通知投递能力。
+
+### 27.6 iOS端应分别管理哪些信息
+
+| 信息 | 来源、保存和切号规则 |
+|---|---|
+| installation_id + installation_secret | 首次需要时调用POST /register_installation取得，配对存入Keychain；正常切号保留，不为每个账号新建安装。安装凭据不是登录身份 |
+| Access Token / Refresh Token | 当前账号登录及设备认证产生；切号后只用B的凭据，不把A的凭据用于B |
+| device_id | 当前账号已登记/验证的业务设备ID；同一iPhone切号不能直接把A的device_id当成B的设备 |
+| 普通APNs token | 系统注册回调取得，只提交push_kind=alert |
+| PushKit VoIP token | PushKit回调取得，只提交push_kind=voip |
+| environment | 来自实际签名/推送环境：development entitlement映射sandbox，production映射production；与后端是test还是正式部署无关 |
+| binding_id / revision / 同步状态 | 按当前账号、device_id、environment、push_kind记录服务端响应；切号时清理旧账号的本地绑定成功标记 |
+
+Token是Apple投递地址，不是登录凭据；切号时可能完全不变。即使token字节没变，新账号也必须登记。不要用token当用户ID、device_id或installation_id。
+
+Apple要求每次启动向系统注册获取当前普通APNs token，不把本地持久化token当作权威值。客户端可用本次进程内的最新回调值协调登录与上报；下次启动重新取得。安装凭据则需安全持久化，两者不能混淆。[Apple注册说明](https://developer.apple.com/documentation/usernotifications/registering-your-app-with-apns)
+
+不要在测试/生产、不同App Bundle ID、普通通知/VoIP之间混用token。环境应核对实际aps-environment签名权限，不能仅用DEBUG宏推断。[Apple环境权限](https://developer.apple.com/documentation/bundleresources/entitlements/aps-environment)
+
+### 27.7 获取Apple token与编码
+
+普通通知通过UIApplication.registerForRemoteNotifications注册，在下面回调取得Data：
+
+```swift
+func application(_ application: UIApplication,
+                 didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data) {
+    let token = deviceToken.map { String(format: "%02x", $0) }.joined()
+    // 把token交给本进程的绑定协调器；push_kind为alert。
+    // 只有当前账号和业务设备认证完成后才能请求绑定接口。
+}
+```
+
+弹窗/声音/角标授权通过UNUserNotificationCenter管理，系统返回token不等于用户已经允许弹窗；本接口也不代表通知权限状态。
+
+VoIP通过PKPushRegistry登记.voIP，在pushRegistry(_:didUpdate:for:)中取pushCredentials.token，用相同hex方式编码并提交push_kind=voip。收到didInvalidatePushTokenFor时停止使用该渠道的旧token；当前服务器尚无独立失效上报/解绑接口，应标记待处理，不提交空token或假token。VoIP专用于来电，不用它替代普通聊天通知。[Apple PushKit说明](https://developer.apple.com/documentation/pushkit/supporting-pushkit-notifications-in-your-app)
+
+不要使用Data.description产生的尖括号字符串，不使用Base64，不假定token固定长度。使用实际Data字节编码，当前接口限制hex长度最多1024字符。日志不打印secret、登录凭据或真实token。
+
+### 27.8 首次启动、登录及后续更新
+
+1. 本地无完整安装凭据时调用POST /register_installation，安全保存返回的一对凭据；超时不要无限创建新安装。
+2. 向Apple注册渠道，等待当前有效token；未登录时只在本进程内等待，不发受保护的绑定请求。
+3. 完成现有登录和register_device/device_verification，取得当前账号的Access Token和有效device_id。仅有login_ticket不能调用绑定接口。
+4. installation凭据、账号设备凭据、Apple token三者都准备好后，调用POST /binding_apns_token。
+5. alert、voip各调用一次；按安装串行提交，等前一个响应后再提交另一个，避免竞争安装级暂停标记。
+6. 200后保存本账号本渠道的响应信息；redis_synced=false记录为待同步，不误判为注册失败。
+7. Apple回调新token时，使用当前账号及设备重新调用同一接口；重新启动/重新登录取得token后也可重报，不依赖“token是否变化”判断是否需要新账号绑定。Access Token刷新、WebSocket重连本身不需要新建安装。
+
+### 27.9 同一iPhone从账号A切换到B：必须遵守的顺序
+
+1. **先停止A的绑定任务**：禁用A的自动重试、token更新上报及待发送绑定队列。为本地登录状态增加一代编号，例如accountGeneration；切号时递增，回调/响应若属于旧代次立即丢弃。
+2. 尽量等A已发出的绑定请求结束再继续。取消URLSession请求不保证服务器没有执行；不能仅依赖取消请求来防止旧A覆盖B。
+3. 退出A的本地会话，关闭A的WebSocket，清理A的本地绑定成功标记及相关已展示/待展示通知。保留安装凭据；不要期待卸载或重新生成安装ID能够解绑A。
+4. 正常完成B登录及设备登记/验证，取得**B的**Access Token和device_id。
+5. 获取/使用本次进程最新的Apple token。即使与A相同，也用B的认证提交alert绑定。
+6. 等alert返回200，再提交B的voip绑定（如果应用提供来电渠道）。两次请求共用installation_id和secret，push_kind和token分别对应各自渠道。
+7. B首次绑定成功时，数据库会更新当前渠道，并停用同安装下属于A/旧业务设备的其他active渠道。因此只登记B的alert不会自动恢复B的voip。
+8. 只接收当前登录代次的绑定响应。新token回调交给同一串行协调器，发送时读取当前账号，不能继续使用回调产生时捕获的A凭据。
+
+例：原来alert=A、voip=A；B的alert登记后变成alert=B(active)、voip=A(disabled)；B的voip再登记后两条均属于B(active)。若任一步redis_synced=false，只能确认数据库阶段已完成，不保证旧Redis授权已清理。
+
+### 27.10 退出、凭据丢失和异常处理
+
+**当前缺少独立解绑接口。** 仅清除本地登录信息、关闭WebSocket、停止系统注册，不会自动把数据库绑定disabled。A退出但还没有B接管时，旧绑定可能仍active；不能向用户承诺退出后服务器已停止该设备推送。现有revoke_device也没有接入本模块的缓存同步，不能当作完整APNs解绑流程。接入正式私密通知前应补齐服务端解绑/撤销链路及发送端授权检查。
+
+| 情况 | 客户端操作 |
+|---|---|
+| HTTP200、redis_synced=true | 保存数据库成功结果；表示Hash同步完成，不表示通知已投递 |
+| HTTP200、redis_synced=false | 保留成功结果，标记待同步；有限前台重试或服务端排查，不无限重放绑定 |
+| 401 | 只刷新当前登录代次的认证，再以最新账号/设备/token重试；切号后不刷新A来重放旧请求 |
+| 403安装凭据错误/撤销 | 停止该凭据重试，进入凭据修复；重新登记安装不是旧绑定迁移或解绑 |
+| 403 device_unavailable | 重新核对当前用户的设备登记/验证，不能伪造device_id |
+| 409 push_token_conflict | token在其他安装仍active，停止自动重试并排查旧安装绑定；重复新建安装不能解决 |
+| 500/503 | 当前请求未确认完成，退避并限制次数；已有暂停可能不会自行消失，需要服务端恢复 |
+| 请求超时或网络断开 | 数据库可能已提交；保持同一安装，当前账号没变时可有限重报最新资料，不认为服务器一定回滚 |
+| Apple暂未返回token | 等系统回调，不发空token；不要用旧账号队列冒充当前绑定 |
+| 用户关闭通知权限/VoIP token失效 | 更新本地状态，停止依赖旧渠道；后端主动禁用入口尚待实现 |
+
+客户端应统一串行化绑定请求，退避重试，禁止旧账号任务复活。服务端尚无请求预期版本协议、持久化恢复及注销解绑，所以这些客户端措施只能减少竞态，不构成严格的切号隔离保证。
+
+验收至少覆盖：alert/voip分别登记、token不变切号、token变化、A请求未完成时切B、Redis故障返回200且false、退出不登录其他账号、安装凭据丢失、环境不匹配。真实推送验收需另外验证APNs发送、通知权限和终端接收。
