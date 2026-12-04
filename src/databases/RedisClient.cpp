@@ -45,6 +45,10 @@ void RedisClient::setHash(const std::string& key, const std::unordered_map<std::
     backend::logging::Scope operationLog{"RedisClient", "setHash"};
     redisPool_.hmset(key,hash.begin(),hash.end());
 }
+void RedisClient::deleteSetValue(const std::string& key,const std::string& setValue) {
+    backend::logging::Scope operationLog{"RedisClient", "deleteSetValue"};
+    redisPool_.srem(key,setValue);
+}
 bool RedisClient::setIfAbsent(const std::string& key,const std::string& value) {
     backend::logging::Scope operationLog{"RedisClient", "setIfAbsent"};
     return redisPool_.set(
@@ -53,6 +57,15 @@ bool RedisClient::setIfAbsent(const std::string& key,const std::string& value) {
        std::chrono::milliseconds{0}, // 不设置过期时间
        sw::redis::UpdateType::NOT_EXIST
    );
+}
+void RedisClient::setSetValue(const std::string& key, const std::string& setValue) {
+    backend::logging::Scope operationLog{"RedisClient", "setSetValue"};
+    redisPool_.sadd(key,setValue);
+}
+void RedisClient::setSetValue(const std::string& key, const std::string& setValue,std::chrono::seconds ttl) {
+    backend::logging::Scope operationLog{"RedisClient", "setSetValue"};
+    redisPool_.sadd(key,setValue);
+    redisPool_.expire(key,ttl);
 }
 sw::redis::OptionalString RedisClient::get(std::string_view key) {
     backend::logging::Scope operationLog{"RedisClient", "get"};
@@ -118,4 +131,16 @@ bool RedisClient::publishHashIfCurrent(const std::string& key, const std::string
         return 1
     )lua";
     return redisPool_.eval<long long>(script, keys.begin(), keys.end(), args.begin(), args.end()) == 1;
+}
+std::unordered_set<std::string> RedisClient::getSet(const std::string& key) {
+    auto result=std::unordered_set<std::string>{};
+    backend::logging::Scope operationLog{"RedisClient", "getSet"};
+    redisPool_.smembers(key,std::inserter(result, result.end()));
+    return result;
+}
+std::unordered_map<std::string,std::string> RedisClient::getHash(const std::string& key) {
+    backend::logging::Scope operationLog{"RedisClient", "getHash"};
+    auto result=std::unordered_map<std::string,std::string>{};
+    redisPool_.hgetall(key,std::inserter(result, result.end()));
+    return result;
 }

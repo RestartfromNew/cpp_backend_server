@@ -3,7 +3,11 @@
 //
 
 #include "service/ApnsService.h"
+#include "common/ApnsBindingParser.h"
 #include <array>
+#include <curl/curl.h>
+#include <jwt-cpp/jwt.h>
+#include <nlohmann/json.hpp>
 #include <boost/uuid/random_generator.hpp>
 #include <boost/uuid/string_generator.hpp>
 #include <openssl/crypto.h>
@@ -146,10 +150,14 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
     bool pause_prepared = false;
     std::string flagKey="push:updating:"+boost::uuids::to_string(candidate.installation_id) ;
     std::string operation_id=boost::uuids::to_string(boost::uuids::random_generator{}());
+    std::optional<BindingRecord> previous_binding;
+
     try {
         const auto before_write = [&](const std::optional<BindingRecord>& previous, bool ownership_changed) {
             // TODO(APNS-REDIS-PAUSE): 第一步，告诉其他进程“这条绑定正在修改，先别拿它发推送”。
             // 要开发：生成本次操作的编号operation_id，在Redis记录暂停状态updating及这个编号。
+            //保存旧设备的信息
+            previous_binding = previous;
             if (!redis_client_.setIfAbsent(flagKey, operation_id)) {
                 throw std::runtime_error("Binding is already being updated");
             }
@@ -171,6 +179,7 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
         if (!result.write) throw std::logic_error("Missing committed binding result");
         auto& write = *result.write;
         // 从这里起数据库已经提交。Redis失败只影响redis_synced，不再向Handler抛出。
+
         try {
             // 完全相同的重复登记不会调用before_write，在这里也取得同一个安装暂停标记。
             if (!pause_prepared) {
@@ -179,11 +188,14 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
                 pause_prepared = true;
             }
             constexpr auto cache_ttl = std::chrono::seconds{300}; // 5分钟，成功同步时刷新。
-            const auto publish = [&](const BindingRecord& binding) {
+            const auto publish = [&](const BindingRecord& binding, bool setDeviceSetRecord) {
                 const std::string environment = binding.environment == Environment::sandbox ? "sandbox" : "production";
                 const std::string push_kind = binding.push_kind == PushKind::alert ? "alert" : "voip";
                 const std::string key = "push:binding:" + boost::uuids::to_string(binding.installation_id) +
                     ":" + environment + ":" + push_kind;
+                //device_key不包括环境
+                const std::string device_key="push:device:" + boost::uuids::to_string(binding.device_id) +
+                    ":"  + push_kind;
                 const auto updated_at = std::chrono::duration_cast<std::chrono::seconds>(
                     binding.updated_at.time_since_epoch()).count();
                 const std::unordered_map<std::string, std::string> fields{
@@ -193,14 +205,35 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
                     {"device_id", boost::uuids::to_string(binding.device_id)},
                     {"environment", environment}, {"push_kind", push_kind},
                     {"token", binding.apns_token}, {"state", transferState(binding.state)},
+                    {"installation_state", binding.installation_state == InstallationState::active ? "active" : "revoked"},
                     {"revision", std::to_string(binding.revision)},
                     {"updated_at", std::to_string(updated_at)}
                 };
                 if (!redis_client_.publishHashIfCurrent(key, flagKey, operation_id, fields, cache_ttl))
                     throw std::runtime_error("Cache publication rejected by operation or revision check");
+                if (setDeviceSetRecord) {
+                    redis_client_.setSetValue(device_key,key, cache_ttl);
+                }
+                else {
+                    redis_client_.deleteSetValue(device_key,key);
+                }
+
+
             };
-            publish(write.binding);
-            for (const auto& disabled : write.disabled_bindings) publish(disabled);
+            // 此时repository_.bindToken已经成功返回，数据库已提交。
+            //如果之前的绑定设备不是更新后的设备，就要删除这条映射
+
+            if (previous_binding &&previous_binding->device_id != write.binding.device_id) {
+                const auto& old = *previous_binding;
+                const std::string environment =old.environment == Environment::sandbox? "sandbox" : "production";
+                const std::string push_kind =old.push_kind == PushKind::alert? "alert" : "voip";
+                const std::string old_device_key ="push:device:" +boost::uuids::to_string(old.device_id) +":" + push_kind;
+                const std::string binding_key ="push:binding:" +boost::uuids::to_string(old.installation_id) +":" + environment + ":" + push_kind;
+                redis_client_.deleteSetValue(old_device_key, binding_key);
+                }
+            publish(write.binding,true);
+
+            for (const auto& disabled : write.disabled_bindings) publish(disabled,false);
             // 全部受影响Hash同步成功后，才解除本次操作的暂停。
             write.redis_synced = redis_client_.removeIfValueMatches(flagKey, operation_id);
             if (!write.redis_synced)
@@ -233,4 +266,175 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
         }
         throw;
     }
+}
+void ApnsService::pushApnsAlert(const std::string& device_id) {
+    backend::logging::Scope operationLog{"ApnsService", "pushApnsAlert"};
+    // 输入先解析成UUID，再统一转成标准字符串，避免大小写造成索引查不到。
+    boost::uuids::uuid target_device;
+    target_device = boost::uuids::string_generator{}(device_id);
+    const std::string device_key = "push:device:" + boost::uuids::to_string(target_device) + ":alert";
+    const auto binding_keys = redis_client_.getSet(device_key);
+    if (binding_keys.empty()) {
+        // TODO(APNS-READ-DB): 按目标device_id和push_kind=alert查库，不限定environment。
+        // 校验账号、设备和安装有效后，带版本/暂停检查回填Hash和索引；当前尚未实现。
+        backend::logging::Logger::write(backend::logging::Level::Debug, "ApnsService", "binding_index_cache_miss");
+        return;
+    }
+    for (const auto& binding_key : binding_keys) {
+        // 索引只应指向binding Hash，不能拿任意Redis key读取。
+        if (!binding_key.starts_with("push:binding:")) continue;
+        const auto fields = redis_client_.getHash(binding_key);
+        const auto binding = backend::apns::parseBindingHash(fields);
+        if (!binding) {
+            // Hash可能比Set更早过期，也可能字段损坏；不能只处理Set为空的情况。
+            // TODO(APNS-READ-DB): 同样查权威数据库并安全回填；不要把缓存未命中当成没有绑定。
+            backend::logging::Logger::write(backend::logging::Level::Debug, "ApnsService", "binding_hash_cache_miss_or_invalid");
+            continue;
+        }
+        const auto& record = *binding; // 已解析出的domain对象：BindingRecord。
+        const std::string environment = record.environment == Environment::sandbox ? "sandbox" : "production";
+        const std::string expected_key = "push:binding:" + boost::uuids::to_string(record.installation_id) +
+            ":" + environment + ":alert";
+        if (record.device_id != target_device || record.push_kind != PushKind::alert ||binding_key != expected_key || record.state != bindingState::active ||record.installation_state != InstallationState::active) continue;
+        if (redis_client_.exists("push:updating:" + boost::uuids::to_string(record.installation_id))) continue;
+        // TODO(APNS-SEND): 使用record.apns_token和record.environment构造实际通知。
+        // 当前没有发送APNs；上述检查只是缓存筛选，不是原子发送授权。
+        // 真正接入发送前，还须处理账号/设备撤销、预期接收用户及并发切号的最终授权检查。
+        const std::string checkUpdating="push:updating:"+boost::uuids::to_string(record.installation_id);
+        bool isUpdating=redis_client_.exists(checkUpdating);
+        if (isUpdating) continue;
+        const std::string token=record.apns_token;
+        sendApnsAlert(token,record.environment);
+
+    }
+}
+
+void ApnsService::sendApnsAlert(const std::string& token, Environment environment) {
+    backend::logging::Scope operationLog{"ApnsService", "sendApnsAlert"};
+    // 1. 检查输入，明确选择环境；不根据token猜测，也不在失败后改环境重发。
+    if (token.empty() || token.size() > 1024 || token.size() % 2 != 0 ||
+        token.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos)
+        throw std::invalid_argument("Invalid APNs device token");
+    if (environment != Environment::sandbox && environment != Environment::production)
+        throw std::invalid_argument("Invalid APNs environment");
+    if (bundle_id_.empty() || bundle_id_.find_first_of("\r\n") != std::string::npos)
+        throw std::runtime_error("Invalid APNs bundle configuration");
+    const auto* curl_features = curl_version_info(CURLVERSION_NOW);
+    if (!curl_features || !(curl_features->features & CURL_VERSION_HTTP2))
+        throw std::runtime_error("libcurl must support HTTP/2 for APNs");
+    const std::string url = std::string{environment == Environment::sandbox
+        ? "https://api.sandbox.push.apple.com/3/device/"
+        : "https://api.push.apple.com/3/device/"} + token;
+
+    // 2. 构造通知。只发通用提醒，不把聊天明文放进Apple通知。
+    const std::string body = nlohmann::json{
+        {"aps", {{"alert", {{"title", "新消息"}, {"body", "你收到了一条新消息"}}},
+                 {"sound", "default"}}}
+    }.dump();
+
+    // 3. 用已有.p8私钥签服务器认证JWT；缓存40分钟，避免每条通知重新生成。
+    std::string authorization;
+    {
+        std::lock_guard lock{provider_token_mutex_};
+        const auto now = std::chrono::system_clock::now();
+        if (provider_token_.empty() || now < provider_token_created_at_ ||
+            now - provider_token_created_at_ >= std::chrono::minutes{40}) {
+            using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
+            Bio memory{BIO_new(BIO_s_mem()), BIO_free};
+            if (!memory || PEM_write_bio_PrivateKey(memory.get(), private_key_.get(),
+                nullptr, nullptr, 0, nullptr, nullptr) != 1)
+                throw std::runtime_error("Unable to prepare APNs signing key");
+            char* data = nullptr;
+            const auto length = BIO_get_mem_data(memory.get(), &data);
+            if (length <= 0 || !data) throw std::runtime_error("Invalid APNs signing key");
+            std::string pem{data, static_cast<std::size_t>(length)};
+            try {
+                provider_token_ = jwt::create().set_type("JWT").set_key_id(key_id_)
+                    .set_issuer(team_id_).set_issued_at(now)
+                    .sign(jwt::algorithm::es256{"", pem});
+            } catch (...) {
+                OPENSSL_cleanse(pem.data(), pem.size());
+                OPENSSL_cleanse(data, static_cast<std::size_t>(length));
+                throw;
+            }
+            OPENSSL_cleanse(pem.data(), pem.size());
+            OPENSSL_cleanse(data, static_cast<std::size_t>(length));
+            provider_token_created_at_ = now;
+        }
+        authorization = "authorization: bearer " + provider_token_;
+    }
+
+    // 4. 发送HTTP/2 POST。main已有curl_global_init；资源离开函数时自动释放。
+    using Curl = std::unique_ptr<CURL, decltype(&curl_easy_cleanup)>;
+    using Headers = std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)>;
+    Curl curl{curl_easy_init(), curl_easy_cleanup};
+    Headers headers{nullptr, curl_slist_free_all};
+    if (!curl) throw std::runtime_error("Unable to initialize APNs HTTP request");
+    const auto add_header = [&](const std::string& value) {
+        auto* updated = curl_slist_append(headers.get(), value.c_str());
+        if (!updated) throw std::runtime_error("Unable to allocate APNs headers");
+        (void)headers.release();
+        headers.reset(updated);
+    };
+    add_header(authorization);
+    add_header("apns-topic: " + bundle_id_); // 普通通知用Bundle ID，不加.voip。
+    add_header("apns-push-type: alert");
+    add_header("apns-priority: 10");
+    add_header("apns-expiration: 0"); // 本例不要求APNs离线保存这条提醒。
+    add_header("content-type: application/json");
+    std::string response;
+    const auto receive = +[](char* data, std::size_t size, std::size_t count, void* context) noexcept -> std::size_t {
+        auto& output = *static_cast<std::string*>(context);
+        if (size && count > (4096 - output.size()) / size) return 0;
+        try { output.append(data, size * count); } catch (...) { return 0; }
+        return size * count;
+    };
+    const auto option = [&](CURLoption name, auto value) {
+        if (curl_easy_setopt(curl.get(), name, value) != CURLE_OK)
+            throw std::runtime_error("Unable to configure APNs HTTP request");
+    };
+    option(CURLOPT_URL, url.c_str());
+    option(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_2TLS));
+    option(CURLOPT_HTTPHEADER, headers.get());
+    option(CURLOPT_POST, 1L);
+    option(CURLOPT_POSTFIELDS, body.c_str());
+    option(CURLOPT_POSTFIELDSIZE, static_cast<long>(body.size()));
+    option(CURLOPT_WRITEFUNCTION, receive);
+    option(CURLOPT_WRITEDATA, &response);
+    option(CURLOPT_CONNECTTIMEOUT, 5L);
+    option(CURLOPT_TIMEOUT, 10L);
+    option(CURLOPT_NOSIGNAL, 1L);
+    option(CURLOPT_SSL_VERIFYPEER, 1L);
+    option(CURLOPT_SSL_VERIFYHOST, 2L);
+    option(CURLOPT_FOLLOWLOCATION, 0L);
+    const auto sent = curl_easy_perform(curl.get());
+    if (sent != CURLE_OK) {
+        backend::logging::Logger::write(backend::logging::Level::Error, "ApnsService",
+            "apns_transport_failed", {{"curl_code", static_cast<int>(sent)}});
+        throw std::runtime_error("APNs transport failed"); // 不暴露含token的URL。
+    }
+    long status = 0, version = 0;
+    if (curl_easy_getinfo(curl.get(), CURLINFO_RESPONSE_CODE, &status) != CURLE_OK ||
+        curl_easy_getinfo(curl.get(), CURLINFO_HTTP_VERSION, &version) != CURLE_OK ||
+        version != CURL_HTTP_VERSION_2_0)
+        throw std::runtime_error("APNs HTTP/2 response was not confirmed");
+    if (status != 200) {
+        const auto result = nlohmann::json::parse(response, nullptr, false);
+        std::string reason = "unknown";
+        if (result.is_object()) {
+            const auto field = result.find("reason");
+            if (field != result.end() && field->is_string()) {
+                const auto& text = field->get_ref<const std::string&>();
+                if (!text.empty() && text.size() <= 80 &&
+                    text.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") == std::string::npos)
+                    reason = text;
+            }
+        }
+        backend::logging::Logger::write(backend::logging::Level::Error, "ApnsService",
+            "apns_rejected", {{"status", status}, {"reason", reason}});
+        throw std::runtime_error("APNs rejected notification");
+    }
+    backend::logging::Logger::write(backend::logging::Level::Info, "ApnsService",
+        "apns_accepted", {{"environment", environment == Environment::sandbox ? "sandbox" : "production"}});
+    // APNs接受不等于手机已展示；本函数不做重试、不自动禁用token。
 }

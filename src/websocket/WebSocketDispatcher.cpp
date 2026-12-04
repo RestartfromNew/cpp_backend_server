@@ -232,8 +232,8 @@ WebsocketRouter parseType(const std::string& type) {
         return WebsocketRouter::RequestUploadPermission;
     return WebsocketRouter::UnKnown;
 }
-WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload)
-    : threadPool_(threadPool), AuthMiddleWare_(authMiddleWare), sessionIdentityService_(session_identity_service), avatarUpload_(std::move(avatarUpload)) {}
+WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload, AlertPush alertPush)
+    : threadPool_(threadPool), AuthMiddleWare_(authMiddleWare), sessionIdentityService_(session_identity_service), avatarUpload_(std::move(avatarUpload)), alertPush_(std::move(alertPush)) {}
 void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply) {
 
     nlohmann::json payload=std::move(frame["payload"]);
@@ -418,6 +418,25 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                                 reply(std::move(push));
                             } catch (const std::exception&) {
                                 // Storage already committed; synchronization can recover delivery.
+                            }
+                            // 只有首次落库成功触发；重复请求不再弹窗。
+                            // 另投递业务任务，消息响应不等待Redis/APNs网络请求。
+                            if (alertPush_) {
+                                try {
+                                    threadPool_.receiveTask([sendAlert = alertPush_,
+                                        recipient = envelope.recipient_device_id] {
+                                        try {
+                                            sendAlert(recipient);
+                                        } catch (...) {
+                                            backend::logging::Logger::write(backend::logging::Level::Warn,
+                                                "dispatcher", "message_apns_failed",
+                                                {{"recipient_device_id", boost::uuids::to_string(recipient)}});
+                                        }
+                                    });
+                                } catch (...) {
+                                    backend::logging::Logger::write(backend::logging::Level::Warn,
+                                        "dispatcher", "message_apns_enqueue_failed");
+                                }
                             }
                             break;
                         }

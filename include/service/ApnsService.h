@@ -7,6 +7,8 @@
 
 #include <cstdlib>
 #include <memory>
+#include <mutex>
+#include <chrono>
 #include <stdexcept>
 #include <string>
 
@@ -28,6 +30,10 @@ public:
     explicit ApnsService(ApnsRepository& repository, RedisClient& redis_client);
     InstallationCredentials registerInstallation();
     ApnsBindingResult bindIOSToken(const ApnsBindingRequest& request);
+    void pushApnsAlert(const std::string &device_id);
+    // 同步发送一条通用新消息通知；APNs接受后正常返回，失败抛异常。
+    // token必须是普通APNs token，environment来自该绑定记录。
+    void sendApnsAlert(const std::string& token, Environment environment);
     
 
 private:
@@ -37,6 +43,10 @@ private:
     std::string key_id_;
     std::string bundle_id_;
     std::string environment_;
+    // 这是服务器访问Apple的认证JWT，不是手机的APNs token。
+    std::mutex provider_token_mutex_;
+    std::string provider_token_;
+    std::chrono::system_clock::time_point provider_token_created_at_{};
     using PrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
     PrivateKey private_key_{nullptr, EVP_PKEY_free};
 };

@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-12-02（新增受保护GET prekey库存查询及客户端补充流程）。
+更新时间：2026-12-03（补充普通APNs alert弹窗测试及客户端准备步骤）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -2192,7 +2192,7 @@ updated_at为Unix秒。200表示数据库已提交；Redis同步失败不再把�
 | revision | 服务端版本，客户端只读；不需要放回请求 |
 | redis_synced | true表示本次涉及的绑定Hash及停用Hash同步、暂停解除成功；false表示数据库已提交但缓存未确认完成 |
 
-redis_synced=true也不代表Apple接受或手机收到通知，不代表用户/设备查询索引及C++ APNs发送链路已完成。false时保存数据库成功结果并标记缓存待同步，不创建新installation、不撤销登录、不无限重发。当前持久化恢复尚未完成，必要时由服务端排查；后续可在应用前台以有限次数重试最新资料。
+redis_synced=true也不代表Apple接受或手机收到通知，不代表完整通知业务链路已完成；C++普通alert发送已进入测试，见第27.11节。false时保存数据库成功结果并标记缓存待同步，不创建新installation、不撤销登录、不无限重发。当前持久化恢复尚未完成，必要时由服务端排查；后续可在应用前台以有限次数重试最新资料。
 
 主键是(installation_id, environment, push_kind)。相同资料重复登记保留binding_id并返回changed=false，但每次成功登记仍递增installation.revision，刷新last_seen_at及绑定时间。token替换、归属变化、重新启用会生成新binding_id。切换账号或业务设备时，同一安装下归属旧账号/设备的其他active渠道一起停用；客户端需分别重新登记所需渠道。
 
@@ -2217,7 +2217,7 @@ Handler响应设置Cache-Control: no-store；Router认证响应沿用原有头�
 
 当前已实现：安装级暂停标记、Lua原子检查operation_id及revision后写Hash、缓存TTL、同步停用渠道、按操作编号解除暂停。普通及停用Hash均为300秒TTL，每次成功发布刷新；缓存过期不删除数据库绑定，也不要求客户端每300秒刷新。读端缓存未命中应查数据库，不能直接当成无绑定。暂停标记不自动过期。
 
-尚未实现：持久化outbox/后台恢复、用户设备查询索引、独立解绑、APNs失效反馈处理和完整发送链路。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
+已加入设备Set索引及普通alert发送函数，当前测试范围见第27.11节。尚未实现持久化outbox/后台恢复、缓存未命中查库、独立解绑、APNs失效反馈及完整生产发送流程。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
 
 隔离验证使用模拟数据库和Redis，未完成完整Linux构建、真实PostgreSQL/Redis及iPhone端到端验收。
 
@@ -2312,6 +2312,54 @@ VoIP通过PKPushRegistry登记.voIP，在pushRegistry(_:didUpdate:for:)中取pus
 客户端应统一串行化绑定请求，退避重试，禁止旧账号任务复活。服务端尚无请求预期版本协议、持久化恢复及注销解绑，所以这些客户端措施只能减少竞态，不构成严格的切号隔离保证。
 
 验收至少覆盖：alert/voip分别登记、token不变切号、token变化、A请求未完成时切B、Redis故障返回200且false、退出不登录其他账号、安装凭据丢失、环境不匹配。真实推送验收需另外验证APNs发送、通知权限和终端接收。
+
+### 27.11 普通alert弹窗测试：客户端接入通知（2026-12-03）
+
+**当前进入普通APNs alert弹窗联调阶段。** 已有C++发送函数sendApnsAlert(token, environment)，以及pushApnsAlert(device_id)从设备索引读取绑定后调用发送的路径。现已通过main注入的回调接入WebSocket Dispatcher的chat.newTextMessage：首次落库成功后，单独投递业务线程池任务调用pushApnsAlert(接收设备ID)，再由该函数调用发送函数。不等待Apple响应就返回消息落库结果。重复请求、权限失败或落库失败不触发；APNs发送/入队失败只记日志，不把已提交消息改成失败。当前为测试阶段，无论WebSocket在线还是离线都尝试alert。没有新增公开HTTP测试发送接口，绑定成功本身不触发通知。
+
+本轮只测试普通通知，不测试PushKit VoIP/CallKit。POST /binding_apns_token格式不变：客户端登录并验证设备后，用普通APNs token登记push_kind=alert，environment匹配实际签名环境。请勿提交PushKit token、把环境猜成后端test环境，或因未弹窗而反复创建installation。
+
+客户端准备：
+
+1. Xcode启用正确Bundle ID的Push Notifications能力，确认签名、Team及aps-environment正确。
+2. 通过UNUserNotificationCenter请求alert、sound、badge权限，并检查实际notificationSettings；已拒绝时需引导用户去系统设置，provisional权限可能只安静送达。
+3. 注册普通远程通知，在didRegisterForRemoteNotificationsWithDeviceToken取得最新Data，编码为hex，再完成alert绑定。需要服务端测试人员确认绑定的设备ID、渠道和环境；不要在公开日志或聊天中粘贴真实token/secret。
+4. 绑定接口HTTP200表示落库成功；redis_synced=false时先排查同步，当前基于device_id的发送依赖Redis索引及Hash，缓存未命中查库仍是TODO。
+5. 前台也希望显示横幅时，设置UNUserNotificationCenter.current().delegate；代理对象需由应用保留，并实现下面回调（iOS14及以上示例）。
+
+```swift
+func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+) {
+    completionHandler([.banner, .list, .sound])
+}
+```
+
+前台展示选项说明见[Apple前台通知文档](https://developer.apple.com/documentation/usernotifications/handling-notifications-and-notification-related-actions)。仅获取token/上传绑定，不代表已经有弹窗权限。
+
+服务端当前固定通知正文：
+
+```json
+{
+  "aps": {
+    "alert": {
+      "title": "新消息",
+      "body": "你收到了一条新消息"
+    },
+    "sound": "default"
+  }
+}
+```
+
+发送参数为apns-push-type: alert、apns-topic: 应用Bundle ID、apns-priority:10、apns-expiration:0。按绑定的environment选择sandbox/production，失败后不自动更换环境或重试。通知不含聊天明文、message_id、envelope_id或指定会话路由，也不设置角标数字。
+
+验收建议：设备先联网，将App置后台或锁屏，由另一账号向该接收设备发送一条全新的chat.newTextMessage；再测试前台代理是否显示横幅。建议接收端先重新完成alert绑定，再在300秒缓存有效期内测试；索引或Hash过期时查库回填仍未实现。实际展示仍受系统通知权限、专注模式及摘要设置影响，不能保证每次立即显示。当前expiration=0表示APNs不存储待离线投递的通知；手机测试时需在线，错过的消息仍应通过既有envelope同步恢复。
+
+日志判定：apns_accepted表示Apple返回HTTP200，不等于手机已展示；apns_rejected查看status/reason（例如BadDeviceToken、DeviceTokenNotForTopic、TopicDisallowed）；apns_transport_failed查看网络/HTTP2支持情况。通知点击只作为唤起App的提示，客户端重新校验当前账号、恢复连接并走已有信封同步，不把这个通用提醒直接当成一条已解密聊天消息。
+
+当前限制：已接入首次落库成功的新消息触发；尚无缓存未命中查库、持久化发送重试/恢复、token失效自动停用及完整切号发送授权保障。先使用测试账号和通用提醒做联调，不将本节视为完整生产通知交付承诺。
 
 ## 28. 查询当前设备可用prekey数量
 

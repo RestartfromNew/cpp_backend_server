@@ -55,8 +55,13 @@ class RedisClient {
     void setHash(const std::string& key, const std::unordered_map<std::string,std::string> &hash);
     void setHashField(const std::string& key, const std::string &field,const std::string &value);
     // key不存在才写入：成功返回true，已存在返回false；连接错误抛异常。
+    std::unordered_map<std::string,std::string> getHash(const std::string& key);
     bool setIfAbsent(const std::string& key,const std::string& value);
     bool removeIfValueMatches(const std::string& key,const std::string& expected);
+    void setSetValue(const std::string& key, const std::string& setValue);
+    void deleteSetValue(const std::string& key,const std::string& setValue);
+    void setSetValue(const std::string& key, const std::string& setValue,std::chrono::seconds ttl);
+    std::unordered_set<std::string> getSet(const std::string& key);
 };
 
 

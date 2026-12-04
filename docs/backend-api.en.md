@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-12-02 (protected GET prekey inventory and client replenishment).
+Last updated: 2026-12-03 (regular APNs alert testing and iOS preparation).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -2064,7 +2064,7 @@ updated_at is Unix seconds. HTTP200 confirms a committed database operation, inc
 | revision | Server version; read-only, not a supported request parameter |
 | redis_synced | true: affected binding Hashes synchronized and operation pause released; false: database committed, cache completion unconfirmed |
 
-true is not an APNs delivery receipt or evidence that user/device indexes and C++ delivery have been implemented. On false, retain database success and mark cache synchronization pending; do not create another installation, undo login or retry indefinitely. Durable recovery is pending; use server investigation or bounded foreground resubmission of current data.
+true is not an APNs delivery receipt or proof of a complete notification workflow; regular C++ alert sending is in testing (section27.11). On false, retain database success and mark cache synchronization pending; do not create another installation, undo login or retry indefinitely. Durable recovery is pending; use server investigation or bounded foreground resubmission of current data.
 
 The key is (installation_id, environment, push_kind). Exact repetitions retain binding_id and return changed=false; each accepted registration still advances installation revision and refreshes last_seen_at and binding timestamps. Token replacement, ownership changes or reactivation generate a new binding_id. Switching accounts/devices disables other active channels owned by the previous account/device in the same installation; clients must register each required channel again.
 
@@ -2089,7 +2089,7 @@ Handler responses use Cache-Control: no-store. Router authentication responses r
 
 Implemented: installation-level pause, Lua operation-ID/revision checks and Hash writes, TTL, disabled-channel synchronization and owner-checked pause release. Active and disabled Hashes expire after300 seconds, refreshed on successful publication. Expiration removes cache only, not database bindings; clients must not register every300 seconds. A future reader must fall back to the database on a miss. Pause markers do not auto-expire.
 
-Pending: durable outbox/recovery, user/device indexes, standalone unbinding, APNs invalidation feedback and full delivery. Redis pause failure before commit still prevents persistence. Request version/idempotency checks are pending: a late old-account request can change database ownership. Client serialization reduces risk but does not replace a server protocol. Current multi-key Lua targets standalone Redis; Cluster requires a consistent hash-slot key design first.
+Device Set indexes and regular alert sending now exist in testing (section27.11). Pending: durable outbox/recovery, cache-miss database fallback, standalone unbinding, APNs invalidation feedback and complete production delivery. Redis pause failure before commit still prevents persistence. Request version/idempotency checks are pending: a late old-account request can change database ownership. Client serialization reduces risk but does not replace a server protocol. Current multi-key Lua targets standalone Redis; Cluster requires a consistent hash-slot key design first.
 
 Verification uses simulated dependencies; full Linux compilation and live PostgreSQL/Redis/iPhone acceptance remain outstanding.
 
@@ -2178,6 +2178,54 @@ Example: initially alert=A and voip=A. B alert registration yields alert=B(activ
 | Permission disabled/VoIP invalidation | Update local state; server-side active disable reporting is still pending |
 
 Client serialization reduces races but does not provide strict account-switch isolation: request version checks, durable recovery and logout unbinding are still missing. Acceptance must cover separate channels, unchanged-token switching, token rotation, in-flight A requests, Redis failure returning200/false, logout without replacement, lost installation credentials and wrong environments. Test actual delivery separately.
+
+### 27.11 Regular alert banner testing: iOS integration notice (2026-12-03)
+
+**Regular APNs alert integration is now in the testing stage.** C++ sendApnsAlert(token, environment) sends the request, and pushApnsAlert(device_id) can resolve cached bindings and call it. main now injects an APNs callback into the WebSocket Dispatcher. On first successful chat.newTextMessage persistence, a separate service-pool task invokes pushApnsAlert(recipient device ID); the message result does not wait for Apple. Duplicates, denied messages and failed persistence do not trigger an alert. APNs/queue failures only log and cannot turn committed message success into failure. During testing, alert is attempted regardless of WebSocket online status. No new public HTTP test-send endpoint exists, and binding alone does not trigger a notification.
+
+This round tests regular alerts, not PushKit VoIP/CallKit. POST /binding_apns_token is unchanged: after login/device verification, register a regular APNs token with push_kind=alert and the actual signed APNs environment. Do not use PushKit tokens or infer APNs environment from the backend deployment name.
+
+Client preparation:
+
+1. Enable Push Notifications for the correct Bundle ID and verify signing Team/aps-environment.
+2. Request alert/sound/badge permission through UNUserNotificationCenter and inspect notificationSettings. Denied permission needs a Settings change; provisional permission may deliver quietly.
+3. Register regular remote notifications, obtain current Data from didRegisterForRemoteNotificationsWithDeviceToken, encode hex and bind. Share only necessary test identifiers through appropriate channels; do not expose real tokens/secrets in public logs or chats.
+4. HTTP200 confirms persistence. If redis_synced=false, investigate synchronization first: device-based testing uses cached device indexes and binding Hashes; database fallback on a cache miss remains TODO.
+5. To show foreground banners, set UNUserNotificationCenter.current().delegate, retain the delegate in the app and implement the following callback (iOS14+).
+
+```swift
+func userNotificationCenter(
+    _ center: UNUserNotificationCenter,
+    willPresent notification: UNNotification,
+    withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+) {
+    completionHandler([.banner, .list, .sound])
+}
+```
+
+See [Apple foreground notification guidance](https://developer.apple.com/documentation/usernotifications/handling-notifications-and-notification-related-actions). Registration/binding does not imply permission to display alerts.
+
+Current fixed payload:
+
+```json
+{
+  "aps": {
+    "alert": {
+      "title": "新消息",
+      "body": "你收到了一条新消息"
+    },
+    "sound": "default"
+  }
+}
+```
+
+Headers: apns-push-type:alert, apns-topic:Bundle ID, apns-priority:10, apns-expiration:0. The binding environment selects sandbox/production; no automatic environment switching or retries. Payload contains no chat plaintext, message/envelope IDs, conversation route or badge count.
+
+Test with the device online, first backgrounded/locked: after fresh alert binding, another account sends a new chat.newTextMessage to that device. Use a new logical message rather than replaying an existing message ID. Test within the300-second cache lifetime because cache-miss database fallback is not implemented. Then test foreground delegate presentation. Permission, Focus and notification-summary settings affect display. expiration=0 asks APNs not to store for later offline delivery; use envelope synchronization to recover messages independently.
+
+apns_accepted means Apple returned HTTP200, not confirmed display. For apns_rejected inspect status/reason (BadDeviceToken, DeviceTokenNotForTopic, TopicDisallowed); for apns_transport_failed inspect network/HTTP2 support. Tapping this generic notification should open the app, validate the current account and run existing envelope synchronization, not create a decrypted chat item from the alert.
+
+First-persistence new-message triggering is connected. Pending: cache-miss database fallback, durable retry/recovery, invalid-token disabling and full account-switch sending authorization. Use test accounts and generic alerts; this section is not a production delivery guarantee.
 
 ## 28. Query available prekeys for an owned device
 

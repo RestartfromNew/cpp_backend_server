@@ -206,6 +206,8 @@ int main()
         WebSocketDispatcher web_socket_dispatcher(service_thread_pool, authMiddleWare, sessionIdentityService,
             [&userService](const boost::uuids::uuid& user_id, std::string_view jpeg_bytes) {
                 return userService.uploadAvatar(user_id, jpeg_bytes);
+            }, [&apns_service](const boost::uuids::uuid& recipient_device_id) {
+                apns_service.pushApnsAlert(boost::uuids::to_string(recipient_device_id));
             });
         WebSocketPool web_socket_pool(web_socket_pool_config,web_socket_dispatcher,authMiddleWare,sessionIdentityService);
         userService.setAvatarChangedHandler([&userService, &web_socket_pool](const boost::uuids::uuid& user_id, const boost::uuids::uuid& avatar_id) {
