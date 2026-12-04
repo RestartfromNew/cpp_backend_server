@@ -17,3 +17,9 @@ boost::uuids::uuid CallService::createCallRecord(const boost::uuids::uuid& calle
         throw std::invalid_argument("call_type must be audio or video");
     return repository_.createCallRecord(caller_id, receiver_id, call_type);
 }
+
+std::vector<CallReceiverDevice> CallService::findReceiverDevices(const boost::uuids::uuid& user_id) {
+    backend::logging::Scope operationLog{"CallService", "findReceiverDevices"};
+    if (user_id.is_nil()) throw std::invalid_argument("Receiver must be a non-nil UUID");
+    return repository_.findReceiverDevices(user_id);
+}

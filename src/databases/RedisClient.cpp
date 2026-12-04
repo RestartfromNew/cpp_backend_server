@@ -45,6 +45,11 @@ void RedisClient::setHash(const std::string& key, const std::unordered_map<std::
     backend::logging::Scope operationLog{"RedisClient", "setHash"};
     redisPool_.hmset(key,hash.begin(),hash.end());
 }
+void RedisClient::setHash(const std::string& key, const std::unordered_map<std::string,std::string> &hash,std::chrono::seconds ttl) {
+    backend::logging::Scope operationLog{"RedisClient", "setHash"};
+    redisPool_.hmset(key,hash.begin(),hash.end());
+    redisPool_.expire(key,ttl);
+}
 void RedisClient::deleteSetValue(const std::string& key,const std::string& setValue) {
     backend::logging::Scope operationLog{"RedisClient", "deleteSetValue"};
     redisPool_.srem(key,setValue);
@@ -104,7 +109,7 @@ bool RedisClient::publishHashIfCurrent(const std::string& key, const std::string
         return !value.empty() && value[0] >= '1' && value[0] <= '9' &&
             value.size() <= 19 && value.find_first_not_of("0123456789") == std::string::npos;
     };
-    if (key.empty() || pause_key.empty() || key == pause_key || operation_id.empty() ||
+    if (key.empty() || pause_key.empty() || key == pause_key ||
         ttl.count() <= 0 || ttl.count() > 86400 || revision == fields.end() ||
         !valid_revision(revision->second) || fields.size() > 64)
         throw std::invalid_argument("Invalid versioned cache publication");
@@ -116,7 +121,12 @@ bool RedisClient::publishHashIfCurrent(const std::string& key, const std::string
     }
     const std::string script = R"lua(
         -- KEYS: 暂停key、绑定Hash。ARGV: 操作编号、版本、TTL、后续字段和值。
-        if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
+        -- 空操作编号是查库回填，只允许在没有暂停时写入；正常发布仍须匹配编号。
+        if ARGV[1] == '' then
+            if redis.call('EXISTS', KEYS[1]) ~= 0 then return 0 end
+        elseif redis.call('GET', KEYS[1]) ~= ARGV[1] then
+            return 0
+        end
         local current = redis.call('HGET', KEYS[2], 'revision')
         if current then
             if not string.match(current, '^[1-9][0-9]*$') or #current > 19 then return 0 end
@@ -144,3 +154,4 @@ std::unordered_map<std::string,std::string> RedisClient::getHash(const std::stri
     redisPool_.hgetall(key,std::inserter(result, result.end()));
     return result;
 }
+

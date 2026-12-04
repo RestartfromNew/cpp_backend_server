@@ -201,7 +201,7 @@ int main()
 
         CallRepository call_repository{databasePool};
         CallService call_service{call_repository};
-        ServiceThreadPool service_thread_pool(4, chat_service, file_service, call_service);
+        ServiceThreadPool service_thread_pool(4, chat_service, file_service, call_service, apns_service);
         SessionIdentityService sessionIdentityService{userRepository};
         WebSocketDispatcher web_socket_dispatcher(service_thread_pool, authMiddleWare, sessionIdentityService,
             [&userService](const boost::uuids::uuid& user_id, std::string_view jpeg_bytes) {
@@ -209,7 +209,7 @@ int main()
             }, [&apns_service](const boost::uuids::uuid& recipient_device_id) {
                 apns_service.pushApnsAlert(boost::uuids::to_string(recipient_device_id));
             });
-        WebSocketPool web_socket_pool(web_socket_pool_config,web_socket_dispatcher,authMiddleWare,sessionIdentityService);
+        WebSocketPool web_socket_pool(web_socket_pool_config,web_socket_dispatcher,authMiddleWare,sessionIdentityService,service_thread_pool);
         userService.setAvatarChangedHandler([&userService, &web_socket_pool](const boost::uuids::uuid& user_id, const boost::uuids::uuid& avatar_id) {
             const nlohmann::json event{{"type", "user.avatar_changed"}, {"user_id", boost::uuids::to_string(user_id)},
                 {"avatar_id", boost::uuids::to_string(avatar_id)}};

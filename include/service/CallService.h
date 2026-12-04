@@ -7,11 +7,15 @@
 
 #include "repository/CallRepository.h"
 
+#include "domain/Call.h"
+
 class CallService {
 public:
     explicit CallService(CallRepository& repository);
     boost::uuids::uuid createCallRecord(const boost::uuids::uuid& caller_id,
         const boost::uuids::uuid& receiver_id, const std::string& call_type);
+
+    std::vector<CallReceiverDevice> findReceiverDevices(const boost::uuids::uuid& user_id);
 private:
     CallRepository& repository_;
 };

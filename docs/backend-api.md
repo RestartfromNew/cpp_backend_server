@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-12-03（补充普通APNs alert弹窗测试及客户端准备步骤）。
+更新时间：2026-12-07（新增通话请求、在线来电、离线VoIP及客户端联调指导）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -2217,7 +2217,7 @@ Handler响应设置Cache-Control: no-store；Router认证响应沿用原有头�
 
 当前已实现：安装级暂停标记、Lua原子检查operation_id及revision后写Hash、缓存TTL、同步停用渠道、按操作编号解除暂停。普通及停用Hash均为300秒TTL，每次成功发布刷新；缓存过期不删除数据库绑定，也不要求客户端每300秒刷新。读端缓存未命中应查数据库，不能直接当成无绑定。暂停标记不自动过期。
 
-已加入设备Set索引及普通alert发送函数，当前测试范围见第27.11节。尚未实现持久化outbox/后台恢复、缓存未命中查库、独立解绑、APNs失效反馈及完整生产发送流程。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
+已加入设备Set索引及普通alert发送函数，当前测试范围见第27.11节。已实现索引未命中及Hash过期时的查库回填和继续发送；尚未实现持久化outbox/后台恢复、独立解绑、APNs失效反馈及完整生产发送保障。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
 
 隔离验证使用模拟数据库和Redis，未完成完整Linux构建、真实PostgreSQL/Redis及iPhone端到端验收。
 
@@ -2324,7 +2324,7 @@ VoIP通过PKPushRegistry登记.voIP，在pushRegistry(_:didUpdate:for:)中取pus
 1. Xcode启用正确Bundle ID的Push Notifications能力，确认签名、Team及aps-environment正确。
 2. 通过UNUserNotificationCenter请求alert、sound、badge权限，并检查实际notificationSettings；已拒绝时需引导用户去系统设置，provisional权限可能只安静送达。
 3. 注册普通远程通知，在didRegisterForRemoteNotificationsWithDeviceToken取得最新Data，编码为hex，再完成alert绑定。需要服务端测试人员确认绑定的设备ID、渠道和环境；不要在公开日志或聊天中粘贴真实token/secret。
-4. 绑定接口HTTP200表示落库成功；redis_synced=false时先排查同步，当前基于device_id的发送依赖Redis索引及Hash，缓存未命中查库仍是TODO。
+4. 绑定接口HTTP200表示落库成功；redis_synced=false时先排查同步，当前发送优先读取Redis；设备Set为空或Hash缺失/格式错误时，会按目标设备和alert渠道查库回填，再重新读取并统一校验。暂停/版本检查拒绝回填时不直接使用查询结果发送。
 5. 前台也希望显示横幅时，设置UNUserNotificationCenter.current().delegate；代理对象需由应用保留，并实现下面回调（iOS14及以上示例）。
 
 ```swift
@@ -2339,27 +2339,82 @@ func userNotificationCenter(
 
 前台展示选项说明见[Apple前台通知文档](https://developer.apple.com/documentation/usernotifications/handling-notifications-and-notification-related-actions)。仅获取token/上传绑定，不代表已经有弹窗权限。
 
-服务端当前固定通知正文：
+服务端当前本地化通知正文（2026-12-04更新）：
 
 ```json
 {
   "aps": {
     "alert": {
-      "title": "新消息",
-      "body": "你收到了一条新消息"
+      "title-loc-key": "APNS_NEW_MESSAGE_TITLE",
+      "loc-key": "APNS_NEW_MESSAGE_BODY"
     },
-    "sound": "default"
+    "sound": "default",
+    "mutable-content": 1
   }
 }
 ```
 
 发送参数为apns-push-type: alert、apns-topic: 应用Bundle ID、apns-priority:10、apns-expiration:0。按绑定的environment选择sandbox/production，失败后不自动更换环境或重试。通知不含聊天明文、message_id、envelope_id或指定会话路由，也不设置角标数字。
 
-验收建议：设备先联网，将App置后台或锁屏，由另一账号向该接收设备发送一条全新的chat.newTextMessage；再测试前台代理是否显示横幅。建议接收端先重新完成alert绑定，再在300秒缓存有效期内测试；索引或Hash过期时查库回填仍未实现。实际展示仍受系统通知权限、专注模式及摘要设置影响，不能保证每次立即显示。当前expiration=0表示APNs不存储待离线投递的通知；手机测试时需在线，错过的消息仍应通过既有envelope同步恢复。
+验收建议：设备先联网，将App置后台或锁屏，由另一账号向该接收设备发送一条全新的chat.newTextMessage；再测试前台代理是否显示横幅。建议分别测试绑定后立即发送，以及超过300秒缓存过期后的发送；过期后服务端会查库安全回填并继续处理，不要求客户端每300秒重新绑定。实际展示仍受系统通知权限、专注模式及摘要设置影响，不能保证每次立即显示。当前expiration=0表示APNs不存储待离线投递的通知；手机测试时需在线，错过的消息仍应通过既有envelope同步恢复。
 
 日志判定：apns_accepted表示Apple返回HTTP200，不等于手机已展示；apns_rejected查看status/reason（例如BadDeviceToken、DeviceTokenNotForTopic、TopicDisallowed）；apns_transport_failed查看网络/HTTP2支持情况。通知点击只作为唤起App的提示，客户端重新校验当前账号、恢复连接并走已有信封同步，不把这个通用提醒直接当成一条已解密聊天消息。
 
-当前限制：已接入首次落库成功的新消息触发；尚无缓存未命中查库、持久化发送重试/恢复、token失效自动停用及完整切号发送授权保障。先使用测试账号和通用提醒做联调，不将本节视为完整生产通知交付承诺。
+当前限制：已接入首次落库成功的新消息触发；尚无持久化发送重试/恢复、token失效自动停用及完整切号发送授权保障。先使用测试账号和通用提醒做联调，不将本节视为完整生产通知交付承诺。
+
+### 27.12 本轮全面检查后的客户端约定与限制（2026-12-03）
+
+本轮未新增或更名HTTP接口，请求及响应字段保持不变。已接通：安装登记 → 登录设备绑定 → 数据库事务 → Redis Hash及设备Set → 新消息首次提交后的业务任务 → HTTP/2 APNs alert。
+
+客户端应按以下规则接入：
+
+| 情况 | 当前行为与客户端操作 |
+|---|---|
+| 创建或更新绑定成功 | HTTP200；保存created/changed/binding_id/revision。redis_synced反映本次Hash、索引操作及暂停处理是否确认完成，不是送达凭据 |
+| 普通新消息首次保存成功 | 针对recipient_device_id排队尝试alert；在线/离线WebSocket均尝试，消息结果不等待Apple |
+| 相同消息重试命中重复 | 返回消息成功及duplicate=true，不再次发alert；不能为了补弹窗随意生成新message_id重复发送聊天消息 |
+| Redis绑定缓存超过300秒 | 服务端按设备查库，回填并重新读取验证后发送；客户端不需要周期性重绑维持TTL |
+| 一条安装绑定被Apple拒绝 | 记录错误，继续尝试同一设备的其他绑定；不自动重试或禁用该token |
+| 手机未显示通知 | 先查权限/前台代理/专注模式及服务端日志；不能只凭绑定200或消息success判断显示成功 |
+| 点击通用提醒 | 当前没有message_id/会话路由，先校验当前登录账号，再同步和解密envelope |
+| 用户退出/切号/撤销设备 | 正常B接管会更新绑定、停用旧渠道并维护索引；但独立退出解绑、撤销缓存联动及严格竞态隔离尚未完成，不保证立即停止旧账号通知 |
+
+**仍需服务端完善的边界，不是客户端改参数能解决：**
+
+- 暂停标记没有TTL，事务回滚、进程退出或缓存同步失败可能留下标记；持久化恢复尚未完成。重复绑token不保证能解除，不能无限重试。
+- Hash与设备Set修改、SADD与EXPIRE仍是分开命令；失败或并发时可能留下不完整索引。Set非空但只包含部分绑定时，当前读端不能确认列表完整。
+- 缓存命中不重新查询账号/设备撤销状态；安装暂停检查也不是与Apple发送原子执行。注销或切号瞬间仍存在旧通知窗口，设备撤销不能当作完整推送解绑。
+- 无持久化发送队列/重试；进程在消息提交后、alert入队前退出可能漏提醒。离线消息仍保存在envelope中，靠同步恢复，不依赖通知可靠送达。
+- 每条实际发送同步占用业务线程，单次HTTP超时10秒；并发量大时会竞争现有业务线程池，尚无专用推送池/连接复用策略。
+- 只按绑定记录的environment选择Apple地址；topic使用服务器统一APNS_BUNDLE_ID。单部署不支持同一绑定接口登记多个Bundle ID；不能混用其他App的token。
+
+建议验收：首次绑定、同资料重复绑定、token更换、alert/voip切号停用、缓存完全过期、Set存在而Hash过期、单条token被拒但其他绑定继续、Redis同步失败仍返回200/false、新消息重复提交不重复alert、前台/后台/锁屏表现、退出/撤销边界。
+
+本轮重新检查了实际新消息分支、发送函数及缓存发送流程，共51项隔离检查通过；Redis/数据库/APNs传输或JWT签名依赖存在模拟替代。未完成完整Linux构建及真实Apple/iPhone端到端验收，不能把此结果视为生产交付验证。
+
+### 27.13 APNs本地化与通知扩展/角标（2026-12-04）
+
+通知alert由title-loc-key/loc-key指定资源名，iOS按App可用语言及用户系统/App语言偏好解析。后端不要求客户端新增language参数，token绑定接口格式不变。客户端需要先在主App的Localizable.strings（或等效String Catalog）加入以下键，并配置默认语言及希望支持的翻译；未提供的语言使用App资源回退规则，不是服务器自动翻译。旧版客户端若没有这些键，不能保证正常文案，发布前应先配齐资源并联调。
+
+```text
+// zh-Hans.lproj/Localizable.strings
+"APNS_NEW_MESSAGE_TITLE" = "新消息";
+"APNS_NEW_MESSAGE_BODY" = "你收到了一条新消息";
+
+// en.lproj/Localizable.strings
+"APNS_NEW_MESSAGE_TITLE" = "New message";
+"APNS_NEW_MESSAGE_BODY" = "You have a new message";
+```
+
+字段正确拼写是 **mutable-content**，值是整数1，位于aps下；不是mutable-cotent、不是字符串"1"，也不是content-available。它让符合条件的alert交给随App部署的UNNotificationServiceExtension处理，不会自动增加角标。
+
+客户端已自行维护角标时，由Notification Service Extension设置修改后通知content.badge，再调用contentHandler。后端不掌握完整客户端未读数，所以本次不发送aps.badge，也不固定设置为1；badge=1表示绝对值1，不是加1。若扩展需要读取主App未读状态，应正确配置App Groups共享存储并处理并发、切号、去重；当前payload无message_id，不能仅凭通知次数保证准确未读数。
+
+请确认扩展target已打包/签名，能够收到本条alert；所有分支及时调用contentHandler，超时处理保留可展示的内容。扩展如主动改写title/body，应使用本地化结果而不是硬编码中文；若它自行读取资源，还需将对应语言资源加入扩展target。未运行或处理超时时，不能假定角标已被更新。
+
+本轮只修改通用alert文案和mutable-content；不添加聊天明文、消息路由或新的推送种类。验证中文/英文、App独立语言设置、前台/后台/锁屏、扩展未运行/超时、角标与App内未读数和切号后的清理。
+
+参考：[Apple通知本地化与字段](https://developer.apple.com/documentation/usernotifications/generating-a-remote-notification)、[Notification Service Extension](https://developer.apple.com/documentation/usernotifications/modifying-content-in-newly-delivered-notifications)。
 
 ## 28. 查询当前设备可用prekey数量
 
@@ -2429,3 +2484,180 @@ curl -i --max-time 10 \
 ```
 
 无需新表或迁移，使用现有users、user_devices、device_one_time_prekeys。应用数据库角色需有SELECT权限。实现已进行20项模拟数据库/UUID的隔离边界检查；完整Linux构建、真实数据库和手机联调仍需部署验收。
+
+
+## 29. 通话来电通知联调（2026-12-07）
+
+### 29.1 当前可以测试什么
+
+当前实现：A通过已有WebSocket发起请求 → 创建app.call_records → 查询B的有效设备和有效VoIP绑定 → Pool保存内存通话 → 在线设备收到WebSocket来电，离线设备通过业务线程池发送APNs VoIP。
+
+本节是当前实现的协议，不代表完整通话已完成。尚无接听、拒接、挂断、响铃确认、状态查询、SDP/ICE转发、媒体连接就绪接口。不要自行发送call.accept、call.end、call.ringing_ack或call.connected并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
+
+第27.11节原有“只测试普通通知”描述限于普通alert测试；现在新增本节VoIP来电通知测试，普通消息协议不变。
+
+### 29.2 客户端事先准备
+
+1. A、B分别登录并使用各自的有效device_id建立现有WebSocket连接；握手方式沿用第18节。A发送业务请求时仍要在消息中带access token，不能只依赖握手认证。
+2. B在线测试不需要VoIP绑定，但需要客户端处理call.incoming。
+3. B离线测试需要已登记installation，并在B当前账号登录后调用POST /binding_apns_token登记PushKit token，字段如下。device_id必须属于B，环境必须匹配App实际签名；alert token不能代替VoIP token。
+
+```json
+{
+  "installation_id": "55555555-5555-4555-8555-555555555555",
+  "secret": "替换为登记installation时获得的64位小写十六进制installation_secret",
+  "device_id": "44444444-4444-4444-8444-444444444444",
+  "environment": "sandbox",
+  "push_kind": "voip",
+  "token": "替换为PushKit回调返回的token字节编码的十六进制字符串"
+}
+```
+
+绑定是HTTP接口，需Authorization: Bearer <B_ACCESS_TOKEN>；示例中的文字占位符必须替换，不能原样提交。详细字段和切号规则见第27节。正常退出WebSocket不等于注销账号；离线测试应保留B的有效账号、设备及绑定。
+
+VoIP来电路径直接查询数据库中的绑定，不要求Redis命中；redis_synced不等于推送送达结果。普通alert路径的Redis行为仍见第27节。
+
+### 29.3 A发起通话：call.requestCall
+
+在现有WebSocket上发送下面这个JSON对象本身，不要再套header/payload_format/payload外壳。这些包装由服务器ApplicationParse内部生成。
+
+```json
+{
+  "type": "call.requestCall",
+  "authorization": "Bearer <A_ACCESS_TOKEN>",
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "receiver_id": "33333333-3333-4333-8333-333333333333",
+  "caller_device_id": "22222222-2222-4222-8222-222222222222",
+  "call_type": "audio"
+}
+```
+
+| 字段 | 规则 |
+|---|---|
+| type | 固定call.requestCall |
+| authorization | 当前A账号Access Token，Bearer格式；Authorization大小写形式也兼容 |
+| request_id | 客户端生成的非零UUID，用来对应这次请求的响应 |
+| receiver_id | B的用户UUID，不是B的device_id |
+| caller_device_id | A当前WebSocket绑定的非零设备UUID，必须与Session一致 |
+| call_type | audio或video；省略时默认audio |
+
+caller_id从认证结果获取，不接受客户端指定身份。UUID字段必须有效且非零。当前没有按request_id落库去重：丢失响应后重发，即使request_id相同也可能新建另一条通话，因此不要无条件自动重试。
+
+### 29.4 A收到的响应
+
+成功通过A原WebSocket返回，不是HTTP响应：
+
+```json
+{
+  "type": "call.requestCall.result",
+  "success": true,
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+客户端用request_id找到本地请求，再保存服务端call_id。success=true表示数据库记录已创建、Pool已保存并尝试投递通知；不保证存在有效接收设备、不保证后台任务投递成功，也不保证Apple接受或B收到。离线APNs发送异步进行，可能在A收到成功之前或之后完成。B也可能先收到来电，再由A收到请求结果。
+
+失败通常为以下结构；更早的认证/Session失败可能返回通用type=error，应统一处理。
+
+```json
+{
+  "type": "call.requestCall.result",
+  "success": false,
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "error": {"code": "invalid_request", "message": "请求错误说明"}
+}
+```
+
+| error.code | 客户端处理 |
+|---|---|
+| invalid_request | 检查UUID、call_type及必填字段；不要原样循环重试 |
+| session_device_mismatch | caller_device_id与当前WebSocket不一致，检查账号/设备上下文 |
+| device_do_not_match_session | 账号或设备状态校验未通过，重新核对登录设备 |
+| missing_authorization / invalid_access_token / access_token_expired / accessToken_do_not_match_session | 补充或刷新匹配当前Session用户的Token |
+| database_unavailable / retry_later / server_busy / call_create_failed / internal_server_error | 本轮显示请求失败；存在部分落库或结果不确定的可能，不自动无限重放 |
+| call_participant_unavailable | 数据库参与者外键等条件不满足，检查用户资料 |
+
+解析失败时可能没有request_id；任务入队失败server_busy响应也可能不带request_id。创建记录与查询设备、保存Pool不是同一个数据库事务，后续步骤失败时数据库中可能已有记录。
+
+### 29.5 B在线：WebSocket来电格式
+
+```json
+{
+  "type": "call.incoming",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "caller_id": "77777777-7777-4777-8777-777777777777",
+    "caller_device_id": "22222222-2222-4222-8222-222222222222",
+    "receiver_id": "33333333-3333-4333-8333-333333333333"
+  }
+}
+```
+
+注意方向差异：A发出的请求字段在顶层；B收到的来电字段在payload中。按通知的payload.receiver_id确认对应当前账号，使用call_id作为本地来电标识和去重依据，同一通话不重复创建UI。caller_id可用于查询/匹配本地联系人；当前不附带display_name。
+
+当前通知没有call_type、截止时间、剩余响铃秒数、SDP或ICE。虽然请求支持video且数据库保存类型，客户端暂时不能从来电通知判断是否视频；本轮先显示通用来电，不默认打开摄像头。收到通知不需要发送聊天信封ACK，call.ringing_ack也尚未实现。
+
+### 29.6 B离线：PushKit来电格式及处理顺序
+
+服务器请求Apple使用目标绑定的environment，apns-push-type=voip、apns-topic=<实际Bundle ID>.voip、apns-priority=10、apns-expiration=0；JWT沿用现有.p8配置。配置APNS_BUNDLE_ID本身不要加.voip。手机收到的用户信息如下：
+
+```json
+{
+  "aps": {},
+  "type": "call.incoming",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "caller_id": "77777777-7777-4777-8777-777777777777",
+    "caller_device_id": "22222222-2222-4222-8222-222222222222",
+    "receiver_id": "33333333-3333-4333-8333-333333333333"
+  }
+}
+```
+
+1. Xcode启用Push Notifications及Background Modes中的Voice over IP；配置CallKit，持有PKPushRegistry并注册.voIP。后台实际通话音频另需Audio后台模式。
+2. PushKit回调中解析type及payload，使用现有call_id作为CallKit UUID，不另生成一个无法关联的通话编号。PushKit唤醒不等于WebSocket自动连接。
+3. 按Apple要求及时调用reportNewIncomingCall并正确完成PushKit completion；不要先等待登录、查库、建立WebSocket或WebRTC握手再报告。对重复/陈旧来电也需正确履行PushKit/CallKit处理要求，不能简单忽略回调。
+4. 并行恢复账号上下文和认证WebSocket。当前还没有通话状态查询接口，无法通过重连自动确认这条通话是否仍有效；不要自行编造状态查询请求。
+5. 当前没有accept/reject/end接口，CallKit上的接听、拒接、结束只能按测试UI处理：不能向用户显示已经建立真实通话。测试实现必须正确完成CallKit action，并提供本地结束/超时清理，避免弹窗一直保留。VoIP通知由PushKit+CallKit处理，不依赖普通通知的Notification Service Extension或mutable-content。
+6. 本地维护以call_id为键的统一来电管理，在线/离线入口交给同一套逻辑；切号时清理旧账号来电UI、串行登记新账号绑定。通知中的receiver_id是账号核对信息，不是认证凭证。
+
+普通新消息通知的本地化、角标、mutable-content规则仍见第27.13节，不套用于本节VoIP来电。Apple接收成功并不保证手机展示；VoIP只用于真实来电，不能用作取消、聊天或保活通知。参见[Apple PushKit来电处理](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)。
+
+### 29.7 建议联调顺序与验收
+
+| 步骤 | 操作 | 预期 |
+|---|---|---|
+| 1 | 编译部署当前服务端；确认B账号、设备、installation、voip binding有效且环境匹配 | 服务启动成功，绑定接口200 |
+| 2 | B保持WebSocket在线，A发送audio请求 | A收到success及call_id，B收到同一call_id的call.incoming |
+| 3 | B主动关闭WebSocket但保留登录及绑定，等待服务器移除在线索引 | 不用注销/撤销设备来模拟离线 |
+| 4 | A发起新请求，使用新的request_id | 服务端记录APNs发送结果，B的PushKit收到JSON并及时展示CallKit |
+| 5 | B有多台有效设备，分别保持在线/离线 | 在线走WebSocket，离线且有有效VoIP绑定的设备收到来电推送 |
+| 6 | 设备没有有效VoIP绑定 | 离线设备不会收到推送；A仍可能得到成功，这不是送达保证 |
+
+使用真机并测试与绑定相符的sandbox/production环境。首次在线联调让A、B连接同一服务器进程；当前在线索引与CallMap都是进程内数据，不能把单进程成功当作跨进程路由已完成。
+
+服务端观察命令：
+
+```bash
+sudo journalctl -u cpp-backend-test.service -f -o cat
+```
+
+| 日志事件 | 含义 |
+|---|---|
+| push_enqueued | 已排入WebSocket Worker，尚非客户端收到 |
+| apns_accepted | Apple返回成功，尚非手机显示 |
+| apns_rejected | 查看status和reason，核对token、环境、Topic及密钥 |
+| apns_transport_failed | HTTP/TLS/网络发送失败 |
+| call_voip_send_failed | 单条离线绑定发送失败，其他任务继续 |
+| call_voip_enqueue_failed | 业务线程池未接收该任务，通话记录仍可能已成功保存 |
+
+### 29.8 当前限制与测试收尾
+
+- Pool仅在创建时判断在线。看似在线却收不到、在线判断后断线，目前不会转VoIP；没有送达ACK和延迟补发。
+- 服务端设置30秒响铃截止时间，但目前只在VoIP执行前检查；没有定时结束、超时广播或自动清理CallMap。不能认为30秒后服务器会通知结束。
+- 没有B多设备抢接、其他设备取消、主叫取消、断线恢复、通话忙线、持久化推送重试或SDP/ICE转发。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
+- 当前没有通话业务级好友/忙线检查；调用者身份和设备有效性检查不能代替这些规则。
+- VoIP任务发送前检查通话快照，不保证检查到APNs发送之间的状态变化完全无竞争；绑定也可能在查库后发生切号或撤销，本轮不具备严格发送栅栏。
+- 每次请求会创建新的数据库记录；反复测试会积累CallMap及未结束数据库记录。测试量保持有限，完成后结束客户端UI；服务重启清空内存，但不会自动结束/删除数据库通话记录。
+- 目前通过的是隔离模拟检查，未完成完整Linux构建、真实数据库及真机端到端验收。客户端对照本节完成在线、离线两条路径后，再开发接听/挂断与媒体协商。

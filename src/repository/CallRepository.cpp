@@ -28,3 +28,52 @@ boost::uuids::uuid CallRepository::createCallRecord(const boost::uuids::uuid& ca
     if (result.rowCount() != 1) throw std::runtime_error("Call record insert failed");
     return boost::uuids::string_generator{}(std::string{result.value(0, 0)});
 }
+
+std::vector<CallReceiverDevice> CallRepository::findReceiverDevices(const boost::uuids::uuid& user_id) {
+    backend::logging::Scope operationLog{"CallRepository", "findReceiverDevices"};
+    if (user_id.is_nil()) throw std::invalid_argument("Receiver must be a non-nil UUID");
+    const std::string parameters[] = {boost::uuids::to_string(user_id)};
+    ConnectionLease lease{pool_};
+    // LEFT JOIN保留没有有效VoIP绑定的设备；两种环境均返回。
+    const auto result = lease.connection().execute(R"(
+        SELECT d.device_id, b.installation_id, b.binding_id, b.environment,
+               b.token, b.revision,
+               floor(EXTRACT(EPOCH FROM b.updated_at) * 1000000)::bigint
+        FROM app.user_devices AS d
+        JOIN app.users AS u ON u.id = d.user_id
+        LEFT JOIN (
+            app.push_bindings AS b
+            JOIN app.installations AS i
+              ON i.installation_id = b.installation_id AND i.state = 'active'
+        ) ON b.device_id = d.device_id AND b.user_id = d.user_id
+             AND b.push_kind = 'voip' AND b.state = 'active'
+        WHERE d.user_id = $1::uuid AND d.status = 'active' AND u.is_active = TRUE
+        ORDER BY d.device_id, b.installation_id, b.environment
+    )", parameters);
+    std::vector<CallReceiverDevice> devices;
+    for (std::size_t row = 0; row < result.rowCount(); ++row) {
+        const auto device_id = boost::uuids::string_generator{}(std::string{result.value(row, 0)});
+        if (devices.empty() || devices.back().device_id != device_id)
+            devices.push_back(CallReceiverDevice{device_id, {}});
+        if (result.isNull(row, 1)) continue; // 该设备没有有效绑定。
+        BindingRecord binding{};
+        binding.device_id = device_id;
+        binding.user_id = user_id;
+        binding.installation_id = boost::uuids::string_generator{}(std::string{result.value(row, 1)});
+        binding.binding_id = boost::uuids::string_generator{}(std::string{result.value(row, 2)});
+        const auto environment = result.value(row, 3);
+        if (environment == "sandbox") binding.environment = Environment::sandbox;
+        else if (environment == "production") binding.environment = Environment::production;
+        else throw std::runtime_error("Invalid binding database environment");
+        binding.apns_token = std::string{result.value(row, 4)};
+        binding.revision = std::stoll(std::string{result.value(row, 5)});
+        binding.updated_at = std::chrono::system_clock::time_point{
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                std::chrono::microseconds{std::stoll(std::string{result.value(row, 6)})})};
+        binding.push_kind = PushKind::voip;
+        binding.state = bindingState::active;
+        binding.installation_state = InstallationState::active;
+        devices.back().voip_bindings.push_back(std::move(binding));
+    }
+    return devices; // 没有有效设备返回空列表；数据库错误继续抛出。
+}

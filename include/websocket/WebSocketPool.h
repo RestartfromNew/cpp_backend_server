@@ -15,9 +15,11 @@
 #include "http/HttpRequest.h"
 #include "server/Connection.h"
 #include "websocket/WebsocketWorker.h"
+#include "service/ServiceThreadPool.h"
 #include <memory>
 #include <vector>
 #include <boost/uuid/uuid.hpp>
+#include <domain/Call.h>
 
 #include "http/HttpRequest.h"
 
@@ -33,22 +35,7 @@ struct OnlineConnection {
     std::uint64_t session_id;  // 防止断线后 fd 重用
     boost::uuids::uuid user_id;
 };
-enum class  CallState {
-    Ringing,Connecting, CallEnded,Calling
-};
-struct CallRecord {
-    boost::uuids::uuid caller_id;
-    boost::uuids::uuid receiver_id;
-    boost::uuids::uuid request_id;
-    boost::uuids::uuid call_id;
-    boost::uuids::uuid caller_device_id;
-    boost::uuids::uuid receiver_device_id;
-    CallState call_state;
-    std::chrono::steady_clock::time_point ring_deadline;
-    // 尚未接通时为空；媒体连接成功后设置。
-    std::optional<std::chrono::steady_clock::time_point> connected_at;
-    std::chrono::seconds duration{0};
-};
+
 
 class WebSocketDispatcher;
 
@@ -56,7 +43,7 @@ class WebSocketDispatcher;
 class WebSocketPool {
     public:
     using Task=std::function<void()>;
-    WebSocketPool(const WebSocketPoolConfig &config,WebSocketDispatcher &dispatcher,AuthMiddleWare &auth_middle_ware,SessionIdentityService &sessionIdentityService);
+    WebSocketPool(const WebSocketPoolConfig &config,WebSocketDispatcher &dispatcher,AuthMiddleWare &auth_middle_ware,SessionIdentityService &sessionIdentityService, ServiceThreadPool &service_thread_pool);
     ~WebSocketPool();
     bool init();
     void close();
@@ -68,12 +55,14 @@ class WebSocketPool {
     void removeIndex(const boost::uuids::uuid &device_id,std::size_t worker_id,int fd,std::uint64_t session_id);
     // HTTP/owner threads only; never wait from a WebSocket worker.
     bool closeSession(const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
-    void createNewCall(const boost::uuids::uuid &call_id);
+    void createNewCall(const CallRecord & call_record, std::vector<CallReceiverDevice> receiver_devices);
 
 private:
     //device_id 和worker的归谁关系
     std::unordered_map<boost::uuids::uuid,OnlineConnection> online_connections_;
     WebSocketDispatcher &dispatcher_;
+    // 借用main创建的服务池；投递后台任务前先释放Pool的锁。
+    ServiceThreadPool &service_thread_pool_;
     AuthMiddleWare &auth_middle_ware_;
     std::mutex mutex_;
     WebSocketPoolConfig config_;

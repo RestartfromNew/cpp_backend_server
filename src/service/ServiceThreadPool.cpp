@@ -8,8 +8,8 @@
 #include <stdexcept>
 #include <iostream>
 ServiceThreadPool::ServiceThreadPool(int count, ChatService& service, FileService& files,
-    CallService& calls)
-    : chatService(service), fileService(files), callService(calls), threadCount(count) {
+    CallService& calls, ApnsService& apns)
+    : chatService(service), fileService(files), callService(calls), apnsService(apns), threadCount(count) {
     if (count <= 0) throw std::invalid_argument("Thread count must be positive");
 }
 

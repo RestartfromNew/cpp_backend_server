@@ -12,6 +12,5 @@ struct FriendshipRequestRecord {
     std::string display_name;
     std::string message;
     TimePoint request_time;
-
 };
 #endif //CPP_BACKEND_SERVER_FRIENDSHIPREQUESTRECORD_H

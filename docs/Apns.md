@@ -1,6 +1,6 @@
 # APNs：安装登记、推送绑定与 Redis 生命周期
 
-更新日期：2026-12-01。
+更新日期：2026-12-03。
 
 本文记录第一版设计：使用 `installation_id + installation_secret` 证明安装记录的控制权，数据库保存持久化状态，Redis 为多进程推送提供共享查询，推送任务异步执行。安装记录不参与聊天密钥、Double Ratchet 或消息排序。
 
@@ -13,7 +13,8 @@
 - 用户已通过独立 Python 脚本验证 VoIP 推送接收。该结果不代表普通消息通知或 C++ 推送发送链路已完成。
 - 已接入公开的 `POST /register_installation`：Handler → ApnsService → ApnsRepository → `app.installations`，main 已完成依赖注入。表需按 SQL 在目标数据库单独创建并授权，程序不自动迁移。
 - 已接入受保护的 `POST /binding_apns_token`：Handler → ApnsService → ApnsRepository事务 → app.push_bindings。验证secret、账号及设备，保存绑定并刷新last_seen，见第5.1节。部署需执行database/migrations/006_push_bindings.sql。
-- Redis状态协调、持久化outbox及推送队列仍是待实施设计；本文其他建议接口及Key不代表已上线能力。当前响应通过redis_synced表示受影响Hash和暂停处理是否完成，未实现完整发送。
+- 已接入设备Set索引、缓存未命中查库回填及实际普通alert发送：main → Dispatcher首次落库成功 → 业务线程池 → pushApnsAlert → sendApnsAlert。重复消息不重复推送，单绑定发送失败不影响其余绑定。
+- redis_synced表示绑定缓存同步结果；持久化outbox、恢复、发送重试、独立解绑和最终授权隔离仍未完成。本文后续完整状态机属于目标设计，不能全部当作现有能力。
 
 第一版先实现普通聊天消息提醒。普通通知与 VoIP 分别登记 token、分别发送；未来共用安装身份和账号切换规则。
 
@@ -177,9 +178,17 @@ PRIMARY KEY (installation_id, environment, push_kind)
 | APNS-REDIS-RECOVER | 失败/提交结果不确定；按operation_id回查权威库，不能盲目恢复旧缓存 |
 | APNS-REDIS-OUTBOX | Repository事务中持久化同步事件，解决提交后进程崩溃导致事件丢失；表和消费者均未实现 |
 
-PAUSE、版本化Hash发布、DISABLE和RESUME已实现；上表中的索引、RETRY、RECOVER和OUTBOX仍未完成。完全相同的重复登记不走事务内PAUSE回调，但提交后也会取得暂停标记再发布。普通/停用Hash均300秒TTL，每次发布刷新；暂停标记不自动过期。Redis操作使用启动配置中的超时。隔离验证使用模拟依赖，完整Linux及真实数据库/Redis联调待验收。
+PAUSE、版本化Hash发布、DISABLE和RESUME已实现；设备Set索引已接入，但Hash/索引尚非一次原子修改；RETRY、RECOVER和OUTBOX仍未完成。完全相同的重复登记不走事务内PAUSE回调，但提交后也会取得暂停标记再发布。普通/停用Hash均300秒TTL，每次发布刷新；暂停标记不自动过期。Redis操作使用启动配置中的超时。隔离验证使用模拟依赖，完整Linux及真实数据库/Redis联调待验收。
 
 客户端详细规则见[API第27.6—27.10节](backend-api.md#276-ios端应分别管理哪些信息)。同一安装保留凭据，切号后使用新账号的认证和业务设备分别登记alert、voip，按安装串行化并废弃旧账号重试。当前没有独立解绑及token失效上报接口，退出本地账号不会自动禁用数据库绑定。
+
+### 5.3 当前发送读取与全面检查结果
+
+设备索引为push:device:device_id:alert，不带environment，成员为各环境的push:binding:installation_id:environment:alert。Hash含安装/绑定/用户/设备ID、环境、渠道、token、授权状态、installation_state、revision、updated_at。两类缓存TTL为300秒；安装暂停key不自动过期。
+
+索引为空或Hash缺失/解析失败时，Repository按UUID设备和渠道查询，联合验证安装、设备和账号有效性，返回所有环境的BindingRecord。PublishBinding复用publishHashIfCurrent：空operation_id表示仅在无暂停且缓存无更新版本时回填。随后重新读取缓存、验证目标设备/渠道/状态/key及暂停，再发送，不能直接拿查库结果绕过检查。
+
+检查发现仍需完善：暂停失败恢复、Hash/Set整体原子同步及索引完整性、账号/设备撤销缓存联动、发送前切号最终授权、持久化发送待办/重试。Lua检查只协调Redis局部操作，不代表跨数据库和APNs发送的原子性。详细客户端约定与验收项见[API第27.12节](backend-api.md#2712-本轮全面检查后的客户端约定与限制2026-12-03)。
 
 ## 6. 账号、设备和 token 的生命周期
 

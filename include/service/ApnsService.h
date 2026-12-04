@@ -18,6 +18,7 @@
 #include "common/Logger.h"
 #include "databases/RedisClient.h"
 #include "domain/Installation.h"
+#include "domain/Call.h"
 #include "domain/ApnsBindingRequest.h"
 #include "domain/ApnsBindingResult.h"
 #include "repository/ApnsRepository.h"
@@ -34,9 +35,13 @@ public:
     // 同步发送一条通用新消息通知；APNs接受后正常返回，失败抛异常。
     // token必须是普通APNs token，environment来自该绑定记录。
     void sendApnsAlert(const std::string& token, Environment environment);
+    // 使用PushKit token发送真实来电；通话编号必须沿用现有记录，不在这里生成。
+    void sendVoIP(const std::string& token, Environment environment, const CallRecord& call);
     
 
 private:
+    void sendNotification(const std::string& token, Environment environment,
+        const std::string& body, bool voip);
     ApnsRepository& repository_;
     RedisClient& redis_client_; // 借用 main 中的客户端，不复制、不负责销毁。
     std::string team_id_;
@@ -49,6 +54,7 @@ private:
     std::chrono::system_clock::time_point provider_token_created_at_{};
     using PrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
     PrivateKey private_key_{nullptr, EVP_PKEY_free};
+    void PublishBinding(const BindingRecord &binding,const std::string &device_key);
 };
 
 

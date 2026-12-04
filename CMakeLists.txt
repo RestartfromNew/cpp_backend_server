@@ -136,6 +136,7 @@ add_executable(cpp_backend_server src/main.cpp
         include/domain/ApnsBindingRequest.h
         include/domain/ApnsBindingResult.h
         include/common/ApnsBindingParser.h
+        include/domain/Call.h
 )
 target_include_directories(
         cpp_backend_server

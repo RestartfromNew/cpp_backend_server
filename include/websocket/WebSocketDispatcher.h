@@ -18,6 +18,7 @@
 #include <domain/SyncEnvelopeRequest.h>
 #include "service/SessionIdentityService.h"
 #include "domain/AvatarErrorCode.h"
+#include "domain/Call.h"
 class ServiceThreadPool;
 
 
@@ -41,12 +42,13 @@ class WebSocketDispatcher {
     public:
     using Task=std::function<void()>;
     using Reply = std::function<void(nlohmann::json)>;
+    using CreateCall = std::function<void(const CallRecord&, std::vector<CallReceiverDevice>)>;
     // main提供调用ApnsService的入口；不让Dispatcher拥有服务或私钥。
     using AlertPush = std::function<void(const boost::uuids::uuid&)>;
     using AvatarUpload = std::function<std::variant<boost::uuids::uuid, AvatarErrorCode>(const boost::uuids::uuid&, std::string_view)>;
     //这个东西负责协调两个池
     explicit WebSocketDispatcher(ServiceThreadPool &threadPool,AuthMiddleWare &AuthMiddleWare,SessionIdentityService &sessionIdentityService, AvatarUpload avatarUpload = {}, AlertPush alertPush = {});
-    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply);
+    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {});
 private:
     std::optional<ParsedCallRequest> parseCallRequest(const nlohmann::json& payload,
         const boost::uuids::uuid& caller_id, const Reply& reply) const;

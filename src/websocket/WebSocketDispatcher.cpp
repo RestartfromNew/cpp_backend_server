@@ -15,6 +15,7 @@
 #include <set>
 #include <utility>
 
+#include "domain/Call.h"
 #include "service/ServiceThreadPool.h"
 #include "domain/UploadPermission.h"
 namespace {
@@ -234,7 +235,7 @@ WebsocketRouter parseType(const std::string& type) {
 }
 WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload, AlertPush alertPush)
     : threadPool_(threadPool), AuthMiddleWare_(authMiddleWare), sessionIdentityService_(session_identity_service), avatarUpload_(std::move(avatarUpload)), alertPush_(std::move(alertPush)) {}
-void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply) {
+void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall) {
 
     nlohmann::json payload=std::move(frame["payload"]);
     if (!payload.is_object()) {
@@ -322,20 +323,32 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
         }
         case  WebsocketRouter::RequestCall : {
             Task task=[this,payload=std::move(payload),
-               authResult,session_user_id,session_device_id,reply]()mutable {
+               authResult,session_user_id,session_device_id,reply,createCall]()mutable {
                 if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
                 const auto parsed = parseCallRequest(payload,
                     std::get<boost::uuids::uuid>(authResult.result), reply);
                 if (!parsed) return; // 解析失败已回复，不能继续创建通话。
+                CallRecord call_record{};
+                call_record.caller_id=parsed->caller_id;
+                call_record.caller_device_id=parsed->caller_device_id;
+                call_record.receiver_id=parsed->receiver_id;
+                call_record.request_id=parsed->request_id;
 
                 nlohmann::json response{{"type", "call.requestCall.result"}, {"success", false},
                     {"request_id", boost::uuids::to_string(parsed->request_id)}};
                 try {
-                    const auto call_id = threadPool_.callService.createCallRecord(
-                        parsed->caller_id, parsed->receiver_id, parsed->call_type);
+                    const auto call_id = threadPool_.callService.createCallRecord(parsed->caller_id, parsed->receiver_id, parsed->call_type);
+                    auto receiver_devices =threadPool_.callService.findReceiverDevices(parsed->receiver_id);
+                    call_record.call_state=CallState::Ringing;
+                    call_record.call_id=call_id;
+                    call_record.ringing_start_time = std::chrono::steady_clock::now();
+                    call_record.ring_deadline = call_record.ringing_start_time + std::chrono::seconds{30};
+                    // 调用Worker传入的回调：在当前业务线程进入Pool，加锁保存后才返回成功。
+                    if (!createCall) throw std::logic_error("Call pool callback is not configured");
+                    createCall(call_record, std::move(receiver_devices));
                     response["success"] = true;
                     response["call_id"] = boost::uuids::to_string(call_id);
-                    // 此成功仅表示记录已提交；尚未创建内存通话状态或通知被叫。
+
                 } catch (const DatabaseError& error) {
                     const char* code = "call_create_failed";
                     if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08"))

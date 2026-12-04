@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-12-03 (regular APNs alert testing and iOS preparation).
+Last updated: 2026-12-07 (call requests, online invitations, offline VoIP and client integration guidance).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -2089,7 +2089,7 @@ Handler responses use Cache-Control: no-store. Router authentication responses r
 
 Implemented: installation-level pause, Lua operation-ID/revision checks and Hash writes, TTL, disabled-channel synchronization and owner-checked pause release. Active and disabled Hashes expire after300 seconds, refreshed on successful publication. Expiration removes cache only, not database bindings; clients must not register every300 seconds. A future reader must fall back to the database on a miss. Pause markers do not auto-expire.
 
-Device Set indexes and regular alert sending now exist in testing (section27.11). Pending: durable outbox/recovery, cache-miss database fallback, standalone unbinding, APNs invalidation feedback and complete production delivery. Redis pause failure before commit still prevents persistence. Request version/idempotency checks are pending: a late old-account request can change database ownership. Client serialization reduces risk but does not replace a server protocol. Current multi-key Lua targets standalone Redis; Cluster requires a consistent hash-slot key design first.
+Device Set indexes and regular alert sending now exist in testing (section27.11). Index-miss/expired-Hash database refill and continued sending are implemented. Pending: durable outbox/recovery, standalone unbinding, APNs invalidation feedback and complete production delivery guarantees. Redis pause failure before commit still prevents persistence. Request version/idempotency checks are pending: a late old-account request can change database ownership. Client serialization reduces risk but does not replace a server protocol. Current multi-key Lua targets standalone Redis; Cluster requires a consistent hash-slot key design first.
 
 Verification uses simulated dependencies; full Linux compilation and live PostgreSQL/Redis/iPhone acceptance remain outstanding.
 
@@ -2190,7 +2190,7 @@ Client preparation:
 1. Enable Push Notifications for the correct Bundle ID and verify signing Team/aps-environment.
 2. Request alert/sound/badge permission through UNUserNotificationCenter and inspect notificationSettings. Denied permission needs a Settings change; provisional permission may deliver quietly.
 3. Register regular remote notifications, obtain current Data from didRegisterForRemoteNotificationsWithDeviceToken, encode hex and bind. Share only necessary test identifiers through appropriate channels; do not expose real tokens/secrets in public logs or chats.
-4. HTTP200 confirms persistence. If redis_synced=false, investigate synchronization first: device-based testing uses cached device indexes and binding Hashes; database fallback on a cache miss remains TODO.
+4. HTTP200 confirms persistence. If redis_synced=false, investigate synchronization first: device-based sending first uses Redis; missing indexes or missing/invalid Hashes trigger database refill, followed by reread and shared validation. Refill rejected by a pause/version check does not bypass validation with a raw database result.
 5. To show foreground banners, set UNUserNotificationCenter.current().delegate, retain the delegate in the app and implement the following callback (iOS14+).
 
 ```swift
@@ -2205,27 +2205,80 @@ func userNotificationCenter(
 
 See [Apple foreground notification guidance](https://developer.apple.com/documentation/usernotifications/handling-notifications-and-notification-related-actions). Registration/binding does not imply permission to display alerts.
 
-Current fixed payload:
+Localized payload (updated2026-12-04):
 
 ```json
 {
   "aps": {
     "alert": {
-      "title": "新消息",
-      "body": "你收到了一条新消息"
+      "title-loc-key": "APNS_NEW_MESSAGE_TITLE",
+      "loc-key": "APNS_NEW_MESSAGE_BODY"
     },
-    "sound": "default"
+    "sound": "default",
+    "mutable-content": 1
   }
 }
 ```
 
 Headers: apns-push-type:alert, apns-topic:Bundle ID, apns-priority:10, apns-expiration:0. The binding environment selects sandbox/production; no automatic environment switching or retries. Payload contains no chat plaintext, message/envelope IDs, conversation route or badge count.
 
-Test with the device online, first backgrounded/locked: after fresh alert binding, another account sends a new chat.newTextMessage to that device. Use a new logical message rather than replaying an existing message ID. Test within the300-second cache lifetime because cache-miss database fallback is not implemented. Then test foreground delegate presentation. Permission, Focus and notification-summary settings affect display. expiration=0 asks APNs not to store for later offline delivery; use envelope synchronization to recover messages independently.
+Test with the device online, first backgrounded/locked: after fresh alert binding, another account sends a new chat.newTextMessage to that device. Use a new logical message rather than replaying an existing message ID. Test both immediately after binding and after the300-second cache expires; database refill now supports continued sending, so periodic client rebinding is unnecessary. Then test foreground delegate presentation. Permission, Focus and notification-summary settings affect display. expiration=0 asks APNs not to store for later offline delivery; use envelope synchronization to recover messages independently.
 
 apns_accepted means Apple returned HTTP200, not confirmed display. For apns_rejected inspect status/reason (BadDeviceToken, DeviceTokenNotForTopic, TopicDisallowed); for apns_transport_failed inspect network/HTTP2 support. Tapping this generic notification should open the app, validate the current account and run existing envelope synchronization, not create a decrypted chat item from the alert.
 
-First-persistence new-message triggering is connected. Pending: cache-miss database fallback, durable retry/recovery, invalid-token disabling and full account-switch sending authorization. Use test accounts and generic alerts; this section is not a production delivery guarantee.
+First-persistence new-message triggering is connected. Pending: durable retry/recovery, invalid-token disabling and full account-switch sending authorization. Use test accounts and generic alerts; this section is not a production delivery guarantee.
+
+### 27.12 Client contract and full-review limitations (2026-12-03)
+
+No HTTP endpoint or request/response field changed in this review. The normal path is connected: installation registration → authenticated binding → database transaction → Redis binding Hash/device Set → post-commit new-message task → HTTP/2 APNs alert.
+
+| Situation | Current behavior and client action |
+|---|---|
+| Binding insert/update committed | HTTP200; retain created/changed/binding_id/revision. redis_synced confirms attempted affected Hash/index/pause processing, not delivery |
+| First successful new-message persistence | Queue an alert attempt for recipient_device_id, regardless of WebSocket online status; message result does not wait for Apple |
+| Duplicate message retry | Success/duplicate=true without another alert. Do not create another message ID merely to force notification retry |
+| Cache expired after300 seconds | Query database, refill and reread through common validation; no periodic client rebinding needed |
+| Apple rejects one binding | Log and continue other bindings for the same device; no automatic retry/invalidation |
+| No visible banner | Inspect permissions, foreground delegate, Focus and server logs. Binding200/message success is not display confirmation |
+| Notification tap | Generic payload has no message/conversation route; validate current login and synchronize/decrypt envelopes |
+| Logout/switch/device revocation | Normal B takeover updates binding, disables old channels and maintains indexes. Standalone logout unbinding, revoke invalidation and strict race isolation remain incomplete |
+
+Server-side limitations, not solvable by changing client request fields:
+
+- Pause keys have no TTL and may remain after rollback/crash/cache failure; durable recovery is missing. Rebinding repeatedly is not a guaranteed repair.
+- Hash/index writes and SADD/EXPIRE remain separate commands. Errors/concurrency may leave a partial index; a nonempty Set does not prove every binding is indexed.
+- Cache hits do not recheck account/device revocation against the database. Pause checks and Apple transmission are not atomic. Account switching/logout may leave an old-notification window; revoke_device is not a complete push unbind operation.
+- No durable push queue/retry. A crash after message commit but before alert enqueue can lose the reminder; recover actual messages through envelope synchronization.
+- Each actual request occupies a service thread synchronously, with a10-second HTTP timeout. No dedicated push pool/connection-reuse strategy exists; high load competes with other business tasks.
+- Environment is selected per binding, while topic uses the deployment-wide APNS_BUNDLE_ID. One deployment does not support registering tokens for arbitrary Bundle IDs.
+
+Acceptance: first/repeated binding, token replacement, alert/voip switching, fully expired cache, existing Set with expired Hash, one rejected token with other bindings continuing, Redis sync failure returning200/false, duplicate messages without repeated alerts, foreground/background/lock-screen behavior and logout/revocation boundaries.
+
+Fifty-one isolated checks exercised the actual new-message branch, sender and cache sending path with simulated dependencies for Redis/database/APNs transport or JWT signing. Full Linux compilation and live Apple/iPhone end-to-end acceptance remain outstanding; this is not production-delivery certification.
+
+### 27.13 Localization and notification extension/badge (2026-12-04)
+
+alert uses title-loc-key/loc-key, resolved from the app's localization resources according to available languages and user system/per-app preferences. No language field or binding request change is required. Add these keys to the main app's Localizable.strings or equivalent String Catalog, with a configured development language and translations. Unsupported languages use resource fallback, not server-side automatic translation. Older clients without these keys do not have guaranteed display text; ship the resources and verify before rollout.
+
+```text
+// zh-Hans.lproj/Localizable.strings
+"APNS_NEW_MESSAGE_TITLE" = "新消息";
+"APNS_NEW_MESSAGE_BODY" = "你收到了一条新消息";
+
+// en.lproj/Localizable.strings
+"APNS_NEW_MESSAGE_TITLE" = "New message";
+"APNS_NEW_MESSAGE_BODY" = "You have a new message";
+```
+
+The exact key is **mutable-content**, integer1 under aps, not mutable-cotent, the string"1" or content-available. Eligible alerts are passed to an embedded UNNotificationServiceExtension. This does not increment the badge automatically.
+
+The client extension can set modified content.badge and invoke contentHandler. The server does not know authoritative client unread totals, so no aps.badge is sent or hardcoded to1; badge1 is an absolute count, not an increment. Shared unread state requires correctly configured App Groups and concurrency/account-switch/deduplication handling. The current generic payload has no message_id; counting notifications alone cannot guarantee accurate unread totals.
+
+Ensure the extension is embedded and signed and completes all paths via contentHandler, including expiration fallback. If it replaces title/body, localize rather than hardcode Chinese; resources used directly by the extension must also belong to its target. Badge modification is not guaranteed if the extension does not execute or times out.
+
+This change affects only generic alert localization/mutable-content; no chat plaintext, routing IDs or new push type. Test Chinese/English, per-app language, foreground/background/lock screen, extension failure/timeouts, badge consistency and account-switch cleanup.
+
+References: [Apple payload localization](https://developer.apple.com/documentation/usernotifications/generating-a-remote-notification), [Notification Service Extension](https://developer.apple.com/documentation/usernotifications/modifying-content-in-newly-delivered-notifications).
 
 ## 28. Query available prekeys for an owned device
 
@@ -2295,3 +2348,136 @@ curl -i --max-time 10 \
 ```
 
 No schema migration is needed. The application database role needs SELECT on existing users/user_devices/device_one_time_prekeys. Twenty isolated boundary checks used simulated database/UUID dependencies; full Linux/live database/mobile acceptance remains outstanding.
+
+
+## 29. Incoming call notification testing (2026-12-07)
+
+### 29.1 Implemented scope
+
+A sends call.requestCall over the existing authenticated WebSocket. The server inserts app.call_records, queries B's active devices and active VoIP bindings, saves a process-local Pool record, then notifies online devices over WebSocket and queues APNs VoIP sends for offline devices through ServiceThreadPool.
+
+Only initial incoming notification is implemented. There are no accept/reject/end, ringing ACK, status lookup, SDP/ICE or media-connected routes. Do not send proposed call.accept, call.end, call.ringing_ack or call.connected messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
+
+### 29.2 Prepare the receiver
+
+Use the existing login/device identity and WebSocket handshake from section18. Online B only needs a call.incoming handler. For offline B, register its installation and POST /binding_apns_token with B's Bearer token and these body fields:
+
+```json
+{
+  "installation_id": "55555555-5555-4555-8555-555555555555",
+  "secret": "<64-lowercase-hex-installation_secret>",
+  "device_id": "44444444-4444-4444-8444-444444444444",
+  "environment": "sandbox",
+  "push_kind": "voip",
+  "token": "<hex-encoded-PushKit-token>"
+}
+```
+
+Replace placeholders. Use PushKit credentials, not the ordinary alert token; match the actual signed APNs environment. Keep B's account/device/installation/binding active when disconnecting its socket. Logging out or revoking the device is not a suitable offline test. See section27 for installation, account switching and token lifecycle.
+
+The current call path reads bindings directly from the database; a Redis hit is not required. redis_synced is not a delivery receipt.
+
+### 29.3 Caller request
+
+Send this JSON object directly as a WebSocket text message. Do not add the server-internal header/payload_format/payload wrapper:
+
+```json
+{
+  "type": "call.requestCall",
+  "authorization": "Bearer <A_ACCESS_TOKEN>",
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "receiver_id": "33333333-3333-4333-8333-333333333333",
+  "caller_device_id": "22222222-2222-4222-8222-222222222222",
+  "call_type": "audio"
+}
+```
+
+receiver_id is B's user UUID. caller_device_id must match A's current socket identity; caller_id comes from authentication. All UUIDs must be valid and nonzero. call_type accepts audio/video, defaults to audio. The request still requires an access token after the authenticated handshake; Authorization is also accepted as a field spelling.
+
+request_id correlates responses but is not a persisted idempotency key. Retrying an ambiguous request can create another call even with the same request_id; do not blindly retry.
+
+### 29.4 Caller response and failures
+
+```json
+{
+  "type": "call.requestCall.result",
+  "success": true,
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+This is a WebSocket response, not HTTP. Store call_id against the pending request. Success means record creation/Pool storage and notification attempts, not delivery or acceptance by B. No targets or failed push enqueue may still produce success. APNs is asynchronous and B may receive the invitation before A receives this result.
+
+Errors generally contain type=call.requestCall.result, success=false, optional request_id and error.code/message. Earlier auth/session errors may instead use type=error. Handle invalid_request, session_device_mismatch, device_do_not_match_session, missing_authorization, invalid_access_token, access_token_expired, accessToken_do_not_match_session, database_unavailable, retry_later, server_busy, call_participant_unavailable, call_create_failed and internal_server_error. Fix input/identity failures instead of retrying unchanged. Parsing/queue failures may omit request_id. Database creation and subsequent target lookup/Pool storage are not one atomic transaction; failure may leave a database record.
+
+### 29.5 Online WebSocket invitation
+
+```json
+{
+  "type": "call.incoming",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "caller_id": "77777777-7777-4777-8777-777777777777",
+    "caller_device_id": "22222222-2222-4222-8222-222222222222",
+    "receiver_id": "33333333-3333-4333-8333-333333333333"
+  }
+}
+```
+
+Requests have top-level fields; incoming events nest them in payload. Check receiver_id against the active account, deduplicate by call_id and resolve caller details locally if available. No display_name, call_type, deadline, SDP or ICE is included. Video is accepted/stored in the request but cannot yet be inferred from the invitation; show a generic incoming call and do not automatically start the camera. Do not acknowledge invitations through chat.envelopes.ack; no call-specific ACK exists yet.
+
+### 29.6 Offline PushKit invitation
+
+APNs uses the binding environment, apns-push-type=voip, apns-topic=<actualBundleID>.voip, priority10, expiration0 and the existing .p8 credentials. Do not append .voip to the configured APNS_BUNDLE_ID itself.
+
+```json
+{
+  "aps": {},
+  "type": "call.incoming",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "caller_id": "77777777-7777-4777-8777-777777777777",
+    "caller_device_id": "22222222-2222-4222-8222-222222222222",
+    "receiver_id": "33333333-3333-4333-8333-333333333333"
+  }
+}
+```
+
+1. Enable Push Notifications and the Voice over IP background mode, configure CallKit and retain a PKPushRegistry registered for .voIP. Background call audio also needs the Audio background mode.
+2. Parse type and payload in the PushKit callback; use the supplied call_id as the CallKit UUID. Waking the app does not automatically connect WebSocket.
+3. Promptly report the incoming call to CallKit and correctly complete the PushKit callback. Do not wait for authentication, WebSocket or WebRTC first. Correctly handle duplicate/stale invitations according to PushKit/CallKit requirements rather than silently dropping the callback.
+4. Restore authenticated signaling in parallel. There is no call status lookup/reconnect reconciliation endpoint yet.
+5. Accept/reject/end actions cannot yet reach the server. Complete CallKit actions correctly, keep the UI explicitly in test mode and provide local termination/timeout cleanup; never indicate a real connected media call. PushKit calls do not use the ordinary alert Notification Service Extension/mutable-content path.
+6. Both notification transports should use one local call manager keyed by call_id. Clean up old-account UI and serialize new bindings on account switch. receiver_id is context, not an authentication credential.
+
+Do not send extra VoIP notifications to cancel calls, deliver chat or keep the app alive. Ordinary alert localization/badge instructions remain in section27.13. [Apple incoming VoIP guidance](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)
+
+### 29.7 Test sequence and diagnostics
+
+| Test | Expected result |
+|---|---|
+| Deploy current build and bind B's valid PushKit token | Server starts, binding returns200 |
+| Keep B online; A creates a call | A gets call_id and B gets matching call.incoming |
+| Disconnect B's WebSocket and wait for its online index removal; keep its credentials active | Subsequent new request goes through offline VoIP |
+| Use a real device and matching environment | PushKit receives the JSON; CallKit promptly displays the test call |
+| B has multiple devices | Online targets use WebSocket; offline targets with valid VoIP bindings get queued sends |
+| B has no active VoIP binding | No offline send; caller success alone does not prove delivery |
+
+For the initial online test, connect A and B to the same server process: online directories and CallMap are process-local and cross-process routing is not implemented here.
+
+```bash
+sudo journalctl -u cpp-backend-test.service -f -o cat
+```
+
+push_enqueued means queued to a socket Worker. apns_accepted means Apple returned success, not that the phone displayed a call. Investigate apns_rejected status/reason, apns_transport_failed, call_voip_send_failed or call_voip_enqueue_failed. One binding failure does not stop the remaining sends.
+
+### 29.8 Current limits
+
+- Online is checked once; missing client ACK or a later disconnect does not trigger delayed VoIP fallback.
+- The30-second deadline is checked before VoIP sending; there is no timer-driven call termination, timeout broadcast or CallMap cleanup.
+- No multi-device answer winner, caller cancellation, busy policy, persistent push retry, media signaling or reconnect state recovery exists. Locally clean up test UI; do not simulate cancellation with another VoIP push.
+- Current identity/device validation does not implement friendship/business call authorization checks.
+- A pre-send snapshot does not eliminate races with later cancellation, account switching or binding revocation; strict send fencing is not implemented.
+- Repeated tests accumulate in-memory and unfinished database records. Keep testing bounded. Restart clears process memory but does not end/delete persisted calls.
+- Validation so far is isolated/mocked. Full Linux build, real database and real-device end-to-end acceptance remain deployment checks.
