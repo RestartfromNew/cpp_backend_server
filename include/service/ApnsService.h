@@ -49,6 +49,7 @@ private:
     std::chrono::system_clock::time_point provider_token_created_at_{};
     using PrivateKey = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
     PrivateKey private_key_{nullptr, EVP_PKEY_free};
+    void PublishBinding(const BindingRecord &binding,const std::string &device_key);
 };
 
 

@@ -40,6 +40,7 @@ class RedisClient {
     RedisClient& operator=(RedisClient&&) = delete;
 
     // 检查暂停标记属于本次操作、缓存版本不更新后，原子写Hash并设置TTL。
+    // operation_id为空表示查库回填，此时必须没有暂停标记；非空仍须匹配标记。
     // 被其他操作或新版本拒绝返回false；参数/Redis错误抛异常。
     bool publishHashIfCurrent(const std::string& key, const std::string& pause_key,
         const std::string& operation_id,
@@ -53,6 +54,7 @@ class RedisClient {
     bool exists(const std::string& key);
     sw::redis::OptionalString get(std::string_view key);
     void setHash(const std::string& key, const std::unordered_map<std::string,std::string> &hash);
+    void setHash(const std::string& key, const std::unordered_map<std::string,std::string> &hash,std::chrono::seconds ttl);
     void setHashField(const std::string& key, const std::string &field,const std::string &value);
     // key不存在才写入：成功返回true，已存在返回false；连接错误抛异常。
     std::unordered_map<std::string,std::string> getHash(const std::string& key);

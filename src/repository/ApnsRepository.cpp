@@ -62,7 +62,7 @@ BindingRecord readBinding(const Rows& rows, std::size_t row) {
     record.updated_at = std::chrono::system_clock::time_point{
         std::chrono::duration_cast<std::chrono::system_clock::duration>(
             std::chrono::microseconds{bindingInteger(rows.value(row, 9))})};
-    record.installation_state = InstallationState::active; // 调用方已锁定并验证安装。
+    record.installation_state = InstallationState::active; // 调用方的SQL已确认安装有效。
     return record;
 }
 
@@ -223,4 +223,34 @@ ApnsBindingResult ApnsRepository::bindToken(const BindingRecord& candidate,
         // 当前仅完成DB阶段；不要误认为返回成功代表Redis已同步。
         return {ApnsBindingStatus::Success, std::move(write)};
     }); // 提交失败同样抛出异常，所有绑定、revision和last_seen更新一起回滚。
+}
+std::vector<BindingRecord> ApnsRepository::findBindingByDeviceId(
+    const boost::uuids::uuid& device_id, const PushKind& push_kind) {
+    backend::logging::Scope operationLog{"ApnsRepository", "findBindingByDeviceId"};
+    if (device_id.is_nil()) throw std::invalid_argument("Invalid binding device UUID");
+    if (push_kind != PushKind::alert && push_kind != PushKind::voip)
+        throw std::invalid_argument("Invalid binding push kind");
+    const std::string parameters[] = {
+        boost::uuids::to_string(device_id), push_kind == PushKind::alert ? "alert" : "voip"};
+    ConnectionLease lease{pool_};
+    // 不限定environment：同一目标设备的sandbox、production绑定都返回，由发送端选择地址。
+    // 同一SQL快照内检查绑定、安装、账号及设备状态；只读，不延长授权或修改last_seen。
+    const auto result = lease.connection().execute(R"(
+        SELECT b.installation_id, b.user_id, b.device_id, b.environment, b.push_kind,
+               b.token, b.binding_id, b.state, b.revision,
+               floor(EXTRACT(EPOCH FROM b.updated_at) * 1000000)::bigint
+        FROM app.push_bindings AS b
+        JOIN app.installations AS i ON i.installation_id = b.installation_id
+        JOIN app.user_devices AS d ON d.device_id = b.device_id AND d.user_id = b.user_id
+        JOIN app.users AS u ON u.id = b.user_id
+        WHERE b.device_id = $1::uuid AND b.push_kind = $2::text
+          AND b.state = 'active' AND i.state = 'active'
+          AND d.status = 'active' AND u.is_active = TRUE
+        ORDER BY b.installation_id, b.environment
+    )", parameters);
+    std::vector<BindingRecord> bindings;
+    bindings.reserve(result.rowCount());
+    for (std::size_t row = 0; row < result.rowCount(); ++row)
+        bindings.push_back(readBinding(result, row));
+    return bindings; // 无有效绑定返回空vector；数据库错误继续抛给调用者。
 }

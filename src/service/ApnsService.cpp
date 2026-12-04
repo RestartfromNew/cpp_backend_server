@@ -267,29 +267,66 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
         throw;
     }
 }
+void ApnsService::PublishBinding(const BindingRecord &binding,const std::string &device_key) {
+    constexpr auto cache_ttl = std::chrono::seconds{300};
+    const std::string environment = binding.environment == Environment::sandbox ? "sandbox" : "production";
+    const std::string push_kind = binding.push_kind == PushKind::alert ? "alert" : "voip";
+    const std::string key = "push:binding:" + boost::uuids::to_string(binding.installation_id) +
+        ":" + environment + ":" + push_kind;
+    // device_key不包括环境
+    const auto updated_at = std::chrono::duration_cast<std::chrono::seconds>(
+        binding.updated_at.time_since_epoch()).count();
+    const std::unordered_map<std::string, std::string> fields{
+        {"installation_id", boost::uuids::to_string(binding.installation_id)},
+        {"binding_id", boost::uuids::to_string(binding.binding_id)},
+        {"user_id", boost::uuids::to_string(binding.user_id)},
+        {"device_id", boost::uuids::to_string(binding.device_id)},
+        {"environment", environment}, {"push_kind", push_kind},
+        {"token", binding.apns_token}, {"state", transferState(binding.state)},
+        {"installation_state", binding.installation_state == InstallationState::active ? "active" : "revoked"},
+        {"revision", std::to_string(binding.revision)},
+        {"updated_at", std::to_string(updated_at)}
+    };
+    const std::string pause_key = "push:updating:" + boost::uuids::to_string(binding.installation_id);
+    // 空操作编号表示查库回填：没有暂停标记、版本不过时才写入。
+    if (!redis_client_.publishHashIfCurrent(key, pause_key, "", fields, cache_ttl)) return;
+    redis_client_.setSetValue(device_key, key, cache_ttl);
+}
 void ApnsService::pushApnsAlert(const std::string& device_id) {
     backend::logging::Scope operationLog{"ApnsService", "pushApnsAlert"};
     // 输入先解析成UUID，再统一转成标准字符串，避免大小写造成索引查不到。
     boost::uuids::uuid target_device;
     target_device = boost::uuids::string_generator{}(device_id);
     const std::string device_key = "push:device:" + boost::uuids::to_string(target_device) + ":alert";
-    const auto binding_keys = redis_client_.getSet(device_key);
+    auto binding_keys = redis_client_.getSet(device_key);
+    bool queried_database = false;
     if (binding_keys.empty()) {
-        // TODO(APNS-READ-DB): 按目标device_id和push_kind=alert查库，不限定environment。
-        // 校验账号、设备和安装有效后，带版本/暂停检查回填Hash和索引；当前尚未实现。
+        // 缓存未命中时先回填，不能直接拿查库结果发送：回填可能因暂停/版本检查被拒绝。
+        auto databaseResult = repository_.findBindingByDeviceId(target_device, PushKind::alert);
+        for (const auto& binding : databaseResult) {
+            PublishBinding(binding, device_key);
+        }
         backend::logging::Logger::write(backend::logging::Level::Debug, "ApnsService", "binding_index_cache_miss");
-        return;
+        queried_database = true;
+        binding_keys = redis_client_.getSet(device_key);
+        if (binding_keys.empty()) return;
     }
     for (const auto& binding_key : binding_keys) {
         // 索引只应指向binding Hash，不能拿任意Redis key读取。
         if (!binding_key.starts_with("push:binding:")) continue;
         const auto fields = redis_client_.getHash(binding_key);
-        const auto binding = backend::apns::parseBindingHash(fields);
+        auto binding = backend::apns::parseBindingHash(fields);
         if (!binding) {
-            // Hash可能比Set更早过期，也可能字段损坏；不能只处理Set为空的情况。
-            // TODO(APNS-READ-DB): 同样查权威数据库并安全回填；不要把缓存未命中当成没有绑定。
-            backend::logging::Logger::write(backend::logging::Level::Debug, "ApnsService", "binding_hash_cache_miss_or_invalid");
-            continue;
+            if (!queried_database) {
+                const auto records = repository_.findBindingByDeviceId(target_device, PushKind::alert);
+                //查库并进行新的发布
+                for (const auto& record : records) {PublishBinding(record, device_key);}
+                queried_database = true;
+            }
+            binding = backend::apns::parseBindingHash(redis_client_.getHash(binding_key));
+            if (!binding) {
+                continue; // 数据库无有效绑定、回填被拒绝或再次过期，跳过
+            }
         }
         const auto& record = *binding; // 已解析出的domain对象：BindingRecord。
         const std::string environment = record.environment == Environment::sandbox ? "sandbox" : "production";
@@ -297,14 +334,20 @@ void ApnsService::pushApnsAlert(const std::string& device_id) {
             ":" + environment + ":alert";
         if (record.device_id != target_device || record.push_kind != PushKind::alert ||binding_key != expected_key || record.state != bindingState::active ||record.installation_state != InstallationState::active) continue;
         if (redis_client_.exists("push:updating:" + boost::uuids::to_string(record.installation_id))) continue;
-        // TODO(APNS-SEND): 使用record.apns_token和record.environment构造实际通知。
-        // 当前没有发送APNs；上述检查只是缓存筛选，不是原子发送授权。
         // 真正接入发送前，还须处理账号/设备撤销、预期接收用户及并发切号的最终授权检查。
         const std::string checkUpdating="push:updating:"+boost::uuids::to_string(record.installation_id);
         bool isUpdating=redis_client_.exists(checkUpdating);
         if (isUpdating) continue;
         const std::string token=record.apns_token;
-        sendApnsAlert(token,record.environment);
+        try {
+            sendApnsAlert(token, record.environment);
+        } catch (...) {
+            // 单条绑定发送失败只记日志，继续尝试其他绑定；不记录token或认证信息。
+            backend::logging::Logger::write(backend::logging::Level::Warn, "ApnsService",
+                "apns_binding_send_failed",
+                {{"binding_id", boost::uuids::to_string(record.binding_id)},
+                 {"environment", environment}});
+        }
 
     }
 }

@@ -2217,7 +2217,7 @@ Handler响应设置Cache-Control: no-store；Router认证响应沿用原有头�
 
 当前已实现：安装级暂停标记、Lua原子检查operation_id及revision后写Hash、缓存TTL、同步停用渠道、按操作编号解除暂停。普通及停用Hash均为300秒TTL，每次成功发布刷新；缓存过期不删除数据库绑定，也不要求客户端每300秒刷新。读端缓存未命中应查数据库，不能直接当成无绑定。暂停标记不自动过期。
 
-已加入设备Set索引及普通alert发送函数，当前测试范围见第27.11节。尚未实现持久化outbox/后台恢复、缓存未命中查库、独立解绑、APNs失效反馈及完整生产发送流程。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
+已加入设备Set索引及普通alert发送函数，当前测试范围见第27.11节。已实现索引未命中及Hash过期时的查库回填和继续发送；尚未实现持久化outbox/后台恢复、独立解绑、APNs失效反馈及完整生产发送保障。Redis在事务前暂停失败时仍会阻止落库；“200”只承诺已提交。请求预期版本/幂等协议也未实现，迟到的旧账号请求仍可能重新覆盖数据库归属；客户端串行化是降低风险的措施，不能替代服务端协议。当前多key Lua适用于现有单机Redis；Redis Cluster需要先统一key槽位设计。
 
 隔离验证使用模拟数据库和Redis，未完成完整Linux构建、真实PostgreSQL/Redis及iPhone端到端验收。
 
@@ -2324,7 +2324,7 @@ VoIP通过PKPushRegistry登记.voIP，在pushRegistry(_:didUpdate:for:)中取pus
 1. Xcode启用正确Bundle ID的Push Notifications能力，确认签名、Team及aps-environment正确。
 2. 通过UNUserNotificationCenter请求alert、sound、badge权限，并检查实际notificationSettings；已拒绝时需引导用户去系统设置，provisional权限可能只安静送达。
 3. 注册普通远程通知，在didRegisterForRemoteNotificationsWithDeviceToken取得最新Data，编码为hex，再完成alert绑定。需要服务端测试人员确认绑定的设备ID、渠道和环境；不要在公开日志或聊天中粘贴真实token/secret。
-4. 绑定接口HTTP200表示落库成功；redis_synced=false时先排查同步，当前基于device_id的发送依赖Redis索引及Hash，缓存未命中查库仍是TODO。
+4. 绑定接口HTTP200表示落库成功；redis_synced=false时先排查同步，当前发送优先读取Redis；设备Set为空或Hash缺失/格式错误时，会按目标设备和alert渠道查库回填，再重新读取并统一校验。暂停/版本检查拒绝回填时不直接使用查询结果发送。
 5. 前台也希望显示横幅时，设置UNUserNotificationCenter.current().delegate；代理对象需由应用保留，并实现下面回调（iOS14及以上示例）。
 
 ```swift
@@ -2355,11 +2355,41 @@ func userNotificationCenter(
 
 发送参数为apns-push-type: alert、apns-topic: 应用Bundle ID、apns-priority:10、apns-expiration:0。按绑定的environment选择sandbox/production，失败后不自动更换环境或重试。通知不含聊天明文、message_id、envelope_id或指定会话路由，也不设置角标数字。
 
-验收建议：设备先联网，将App置后台或锁屏，由另一账号向该接收设备发送一条全新的chat.newTextMessage；再测试前台代理是否显示横幅。建议接收端先重新完成alert绑定，再在300秒缓存有效期内测试；索引或Hash过期时查库回填仍未实现。实际展示仍受系统通知权限、专注模式及摘要设置影响，不能保证每次立即显示。当前expiration=0表示APNs不存储待离线投递的通知；手机测试时需在线，错过的消息仍应通过既有envelope同步恢复。
+验收建议：设备先联网，将App置后台或锁屏，由另一账号向该接收设备发送一条全新的chat.newTextMessage；再测试前台代理是否显示横幅。建议分别测试绑定后立即发送，以及超过300秒缓存过期后的发送；过期后服务端会查库安全回填并继续处理，不要求客户端每300秒重新绑定。实际展示仍受系统通知权限、专注模式及摘要设置影响，不能保证每次立即显示。当前expiration=0表示APNs不存储待离线投递的通知；手机测试时需在线，错过的消息仍应通过既有envelope同步恢复。
 
 日志判定：apns_accepted表示Apple返回HTTP200，不等于手机已展示；apns_rejected查看status/reason（例如BadDeviceToken、DeviceTokenNotForTopic、TopicDisallowed）；apns_transport_failed查看网络/HTTP2支持情况。通知点击只作为唤起App的提示，客户端重新校验当前账号、恢复连接并走已有信封同步，不把这个通用提醒直接当成一条已解密聊天消息。
 
-当前限制：已接入首次落库成功的新消息触发；尚无缓存未命中查库、持久化发送重试/恢复、token失效自动停用及完整切号发送授权保障。先使用测试账号和通用提醒做联调，不将本节视为完整生产通知交付承诺。
+当前限制：已接入首次落库成功的新消息触发；尚无持久化发送重试/恢复、token失效自动停用及完整切号发送授权保障。先使用测试账号和通用提醒做联调，不将本节视为完整生产通知交付承诺。
+
+### 27.12 本轮全面检查后的客户端约定与限制（2026-12-03）
+
+本轮未新增或更名HTTP接口，请求及响应字段保持不变。已接通：安装登记 → 登录设备绑定 → 数据库事务 → Redis Hash及设备Set → 新消息首次提交后的业务任务 → HTTP/2 APNs alert。
+
+客户端应按以下规则接入：
+
+| 情况 | 当前行为与客户端操作 |
+|---|---|
+| 创建或更新绑定成功 | HTTP200；保存created/changed/binding_id/revision。redis_synced反映本次Hash、索引操作及暂停处理是否确认完成，不是送达凭据 |
+| 普通新消息首次保存成功 | 针对recipient_device_id排队尝试alert；在线/离线WebSocket均尝试，消息结果不等待Apple |
+| 相同消息重试命中重复 | 返回消息成功及duplicate=true，不再次发alert；不能为了补弹窗随意生成新message_id重复发送聊天消息 |
+| Redis绑定缓存超过300秒 | 服务端按设备查库，回填并重新读取验证后发送；客户端不需要周期性重绑维持TTL |
+| 一条安装绑定被Apple拒绝 | 记录错误，继续尝试同一设备的其他绑定；不自动重试或禁用该token |
+| 手机未显示通知 | 先查权限/前台代理/专注模式及服务端日志；不能只凭绑定200或消息success判断显示成功 |
+| 点击通用提醒 | 当前没有message_id/会话路由，先校验当前登录账号，再同步和解密envelope |
+| 用户退出/切号/撤销设备 | 正常B接管会更新绑定、停用旧渠道并维护索引；但独立退出解绑、撤销缓存联动及严格竞态隔离尚未完成，不保证立即停止旧账号通知 |
+
+**仍需服务端完善的边界，不是客户端改参数能解决：**
+
+- 暂停标记没有TTL，事务回滚、进程退出或缓存同步失败可能留下标记；持久化恢复尚未完成。重复绑token不保证能解除，不能无限重试。
+- Hash与设备Set修改、SADD与EXPIRE仍是分开命令；失败或并发时可能留下不完整索引。Set非空但只包含部分绑定时，当前读端不能确认列表完整。
+- 缓存命中不重新查询账号/设备撤销状态；安装暂停检查也不是与Apple发送原子执行。注销或切号瞬间仍存在旧通知窗口，设备撤销不能当作完整推送解绑。
+- 无持久化发送队列/重试；进程在消息提交后、alert入队前退出可能漏提醒。离线消息仍保存在envelope中，靠同步恢复，不依赖通知可靠送达。
+- 每条实际发送同步占用业务线程，单次HTTP超时10秒；并发量大时会竞争现有业务线程池，尚无专用推送池/连接复用策略。
+- 只按绑定记录的environment选择Apple地址；topic使用服务器统一APNS_BUNDLE_ID。单部署不支持同一绑定接口登记多个Bundle ID；不能混用其他App的token。
+
+建议验收：首次绑定、同资料重复绑定、token更换、alert/voip切号停用、缓存完全过期、Set存在而Hash过期、单条token被拒但其他绑定继续、Redis同步失败仍返回200/false、新消息重复提交不重复alert、前台/后台/锁屏表现、退出/撤销边界。
+
+本轮重新检查了实际新消息分支、发送函数及缓存发送流程，共51项隔离检查通过；Redis/数据库/APNs传输或JWT签名依赖存在模拟替代。未完成完整Linux构建及真实Apple/iPhone端到端验收，不能把此结果视为生产交付验证。
 
 ## 28. 查询当前设备可用prekey数量
 
