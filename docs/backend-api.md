@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-12-07（新增接听抢接、主叫与其他设备通知及客户端接听流程）。
+更新时间：2026-12-08（结束通话、拒接/取消通知、状态解析及异步落库）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -2492,7 +2492,7 @@ curl -i --max-time 10 \
 
 当前实现：A通过已有WebSocket发起请求 → 创建app.call_records → 查询B的有效设备和有效VoIP绑定 → Pool保存内存通话 → 在线设备收到WebSocket来电，离线设备通过业务线程池发送APNs VoIP。
 
-本节是当前实现的协议，不代表完整通话已完成。接听接口call.answerCall已接入，见第29.9节；尚无拒接、挂断、响铃确认、状态查询、SDP/ICE转发、媒体连接就绪接口。不要自行发送call.accept、call.end、call.ringing_ack或call.connected并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
+本节是当前实现的协议，不代表完整通话已完成。接听接口call.answerCall已接入，见第29.9节；结束、拒接和取消统一使用call.endCall，见第29.10节。尚无响铃确认、状态查询、SDP/ICE转发、媒体连接就绪接口。不要自行发送call.accept、call.end、call.ringing_ack或call.connected并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
 
 第27.11节原有“只测试普通通知”描述限于普通alert测试；现在新增本节VoIP来电通知测试，普通消息协议不变。
 
@@ -2619,7 +2619,7 @@ caller_id从认证结果获取，不接受客户端指定身份。UUID字段必�
 2. PushKit回调中解析type及payload，使用现有call_id作为CallKit UUID，不另生成一个无法关联的通话编号。PushKit唤醒不等于WebSocket自动连接。
 3. 按Apple要求及时调用reportNewIncomingCall并正确完成PushKit completion；不要先等待登录、查库、建立WebSocket或WebRTC握手再报告。对重复/陈旧来电也需正确履行PushKit/CallKit处理要求，不能简单忽略回调。
 4. **客户端收到VoIP来电后，必须主动建立或恢复与服务器的认证WebSocket，不要等用户点击接听才开始建连。** PushKit只负责唤醒和递送来电，不会自动创建WebSocket。若已有当前账号、当前设备的可用连接则复用；否则恢复对应账号凭据，必要时先刷新Access Token，再按第18节完成握手。及时报告CallKit与建连应并行进行，不能等待建连后才报告来电。服务器只能通过已注册的在线连接发送call.callpicked等后续通知；建连失败时按系统允许的后台执行时间有限重连，不得假定通知一定送达。当前没有通话状态查询、离线通知补取或重连状态核对接口，已错过的通知不会因建连而自动重放。
-5. 用户接听时通过已认证WebSocket发送call.answerCall，处理顺序见第29.9节。拒接、结束尚无服务端接口；正确完成CallKit action并提供本地测试清理。接听成功只进入连接中，不能表示媒体已接通。VoIP通知由PushKit+CallKit处理，不依赖普通通知的Notification Service Extension或mutable-content。
+5. 用户接听时通过已认证WebSocket发送call.answerCall，处理顺序见第29.9节。拒接、取消和挂断通过call.endCall提交，见第29.10节；正确完成CallKit action并提供断线/漏收时的本地清理。接听成功只进入连接中，不能表示媒体已接通。VoIP通知由PushKit+CallKit处理，不依赖普通通知的Notification Service Extension或mutable-content。
 6. 本地维护以call_id为键的统一来电管理，在线/离线入口交给同一套逻辑；切号时清理旧账号来电UI、串行登记新账号绑定。通知中的receiver_id是账号核对信息，不是认证凭证。
 
 普通新消息通知的本地化、角标、mutable-content规则仍见第27.13节，不套用于本节VoIP来电。Apple接收成功并不保证手机展示；VoIP只用于真实来电，不能用作取消、聊天或保活通知。参见[Apple PushKit来电处理](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)。
@@ -2655,12 +2655,12 @@ sudo journalctl -u cpp-backend-test.service -f -o cat
 ### 29.8 当前限制与测试收尾
 
 - Pool仅在创建时判断在线。看似在线却收不到、在线判断后断线，目前不会转VoIP；没有送达ACK和延迟补发。
-- 服务端设置30秒响铃截止时间，目前在VoIP执行前及接听抢接时检查；没有定时结束、超时广播或自动清理CallMap。不能认为30秒后服务器会通知结束。
-- 已实现单进程内B多设备抢接及其他在线设备的call.callpicked通知；仍无主叫取消、断线恢复、通话忙线、持久化推送重试或SDP/ICE转发。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
+- 服务端设置30秒响铃截止时间，目前在VoIP执行前及接听抢接时检查；没有定时结束或超时广播；仅显式结束且落库成功后清理CallMap。不能认为30秒后服务器会通知结束。
+- 已实现单进程内B多设备抢接及其他在线设备的call.callpicked通知；主叫取消和被叫拒接已通过call.endCall接入；仍无断线恢复、通话忙线、持久化推送重试或SDP/ICE转发。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
 - 当前没有通话业务级好友/忙线检查；调用者身份和设备有效性检查不能代替这些规则。
 - VoIP任务发送前检查通话快照，不保证检查到APNs发送之间的状态变化完全无竞争；绑定也可能在查库后发生切号或撤销，本轮不具备严格发送栅栏。
-- 每次请求会创建新的数据库记录；反复测试会积累CallMap及未结束数据库记录。测试量保持有限，完成后结束客户端UI；服务重启清空内存，但不会自动结束/删除数据库通话记录。
-- 目前通过的是隔离模拟检查，未完成完整Linux构建、真实数据库及真机端到端验收。在线WebSocket及离线VoIP来电已由用户真机确认；本次接听流程仍需真机验收，挂断与媒体协商待实现。
+- 每次发起请求会创建新记录；显式call.endCall后异步更新数据库，确认成功才清理对应CallMap。未主动结束、落库失败或进程提前退出仍会留下记录；服务重启只清空内存，不自动修复数据库。
+- 目前通过的是隔离模拟检查，未完成完整Linux构建、真实数据库及真机端到端验收。在线WebSocket及离线VoIP来电已由用户真机确认；接听及结束流程仍需完整Linux/数据库/真机验收，媒体协商待实现。
 
 
 ### 29.9 接听接口与接听后的客户端流程
@@ -2717,7 +2717,7 @@ B从call.incoming中保存call_id。若由PushKit唤醒，先按第29.6节及时
 }
 ```
 
-B成功后停止本机响铃，切到“正在连接”，保留该call_id和本机设备身份。按CallKit规则完成接听action及后续音频会话管理；不要显示已建立媒体，也不要开始按实际通话计时。此时Pool已记录胜出设备，尚未写数据库接通时间。
+B成功后停止本机响铃，切到“正在连接”，保留该call_id和本机设备身份。按CallKit规则完成接听action及后续音频会话管理；不要显示已建立媒体，也不要开始按实际通话计时。此时Pool已记录胜出设备；接听不会直接写数据库，后续结束时才异步保存已有的接通时间（若存在）。
 
 失败示例：
 
@@ -2789,4 +2789,164 @@ B1点击接听 → call.answerCall
 
 建议使用A和B1/B2三台设备测试：正常接听、B1/B2同时抢接（一个成功）、超过30秒接听（失败）、非被叫设备请求（拒绝）、重复点击（不得新建通话）。确认A拿到胜出设备，另一台在线B设备关闭弹窗。A、B必须路由到同一进程拥有的通话状态；当前不是跨进程原子抢接。
 
-接听成功后没有“媒体就绪”上报、通话计时、挂断广播或数据库接通更新。先验收上述连接中流程，再继续接入信令交换；当前不要宣称音视频通话已经完成。
+接听成功后仍无“媒体就绪”上报和信令转发，不能表示音视频已接通；结束接口及其通知、时长字段和异步落库见第29.10节。
+
+
+### 29.10 结束、拒接和取消：call.endCall（2026-12-08）
+
+#### 客户端提交格式
+
+A取消未接听呼叫、B拒接来电、A或胜出B设备结束Connecting/Calling，都发送同一条WebSocket请求：
+
+```json
+{
+  "type": "call.endCall",
+  "authorization": "Bearer <当前操作者ACCESS_TOKEN>",
+  "request_id": "99999999-9999-4999-8999-999999999999",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "device_id": "44444444-4444-4444-8444-444444444444"
+}
+```
+
+消息字段在顶层，不套内部payload包装。request_id是这次结束操作的非零UUID；call_id沿用原通话；device_id是当前操作设备，必须匹配当前已认证WebSocket。**这里字段叫device_id，不是receiver_device_id，也不是sender_device_id。** 用户身份从Access Token取得；不要提交sender_id、状态、结束时间、duration或reason来控制服务器判断。
+
+#### 服务器状态转换和权限
+
+| 原状态 | 允许的操作设备 | 结果 | end_reason落库值 |
+|---|---|---|---|
+| Ringing | A的原主叫设备 | A取消，整通电话结束 | cancelled |
+| Ringing | B在该通话目标列表中的任一设备 | B拒接，整通电话结束，不只关闭这台设备 | refused |
+| Connecting / Calling | A的原主叫设备或B已抢接成功的设备 | 挂断，整通电话结束 | hangup |
+| CallEnded / 已从Map删除 / 不存在 | 任意设备 | 返回call_end_unavailable，不重复结束 | 不重新写入 |
+
+用户和设备必须同时匹配；B其他未胜出的设备不能结束已进入Connecting/Calling的通话。检查和状态修改在该通话记录锁内完成，与抢接竞争同一把锁：拒接/取消先成功则后续接听失败；抢接先成功则之后按Connecting权限判断，其他B设备不能再拒接整通电话。
+
+当前EndCall不额外检查ring_deadline，因此超过30秒但仍停留在Ringing的记录，合法设备仍可显式结束；不要把接听超时规则误套为结束接口拒绝规则。
+
+#### 发起结束请求的设备收到结果
+
+```json
+{
+  "type": "call.endCall.result",
+  "success": true,
+  "request_id": "99999999-9999-4999-8999-999999999999",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+成功表示内存通话已进入CallEnded、同步通知投递流程完成，不保证对方收到，不表示数据库已保存。数据库任务入队/执行失败也不把这个结果改为失败。结束通知可能先于本响应到达；客户端按call_id与request_id分别管理终态和请求状态。
+
+失败示例：
+
+```json
+{
+  "type": "call.endCall.result",
+  "success": false,
+  "request_id": "99999999-9999-4999-8999-999999999999",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "error": {"code": "call_end_unavailable", "message": "Call cannot be ended"}
+}
+```
+
+| error.code | 解析/处理 |
+|---|---|
+| invalid_request | 缺字段、类型错误、UUID格式错误或全零 |
+| session_device_mismatch / device_do_not_match_session | 当前设备或账号与WebSocket身份不符 |
+| missing_authorization / invalid_access_token / access_token_expired / accessToken_do_not_match_session | 走现有认证处理；确认在认证阶段拒绝才可在刷新后重新提交 |
+| call_end_unavailable | 不存在、已结束、已清理、用户/设备无权操作或状态不允许；不能据此精确判断是哪一种 |
+| call_end_failed | 回调缺失或异常；可能状态已结束但通知投递异常，不能当成通话仍进行中 |
+| server_busy | 结束业务Task未入队；响应可能不含request_id/call_id |
+
+解析早期错误也可能不带request_id，认证可能返回通用type=error。**当前结束接口不幂等**：成功后重发（即使request_id相同）通常会返回call_end_unavailable。不要自动无限重试，不要因重复请求失败恢复已结束UI。超时/断线导致响应丢失时结果不确定，当前无状态查询或离线补取。
+
+#### 响铃阶段的通知：按接收角色解析
+
+| 谁操作 | 谁收到 | JSON顶层type | 客户端动作 |
+|---|---|---|---|
+| B1拒接 | B1 | call.callrefuseAccepted | 确认本机拒接，结束本地来电 |
+| B1拒接 | A原主叫设备 | call.refused | 显示对方拒接，停止回铃 |
+| B1拒接 | B其他目标设备 | call.refusedInOtherDevices | 显示其他设备已拒接并关闭来电 |
+| A取消 | A原主叫设备 | call.callrefuseAccepted | 确认本机取消，停止呼叫 |
+| A取消 | B全部目标设备 | call.callerEndedTheCall | 显示主叫取消，关闭来电 |
+
+**大小写及拼写必须原样匹配**，尤其call.callrefuseAccepted、call.refusedInOtherDevices、call.callerEndedTheCall。call.callrefuseAccepted同时用于A取消和B拒接，只确认当前操作；客户端结合本地角色/待结束操作解释，不要一律显示“被叫拒接”。
+
+这五种消息的payload结构相同，仅type不同，例如：
+
+```json
+{
+  "type": "call.refusedInOtherDevices",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666"
+  }
+}
+```
+
+这些通知没有request_id、duration、reason或操作人字段。不能按call.answerCall.result的顶层字段方式解析；从payload.call_id找到本地通话，停止响铃、移除待接听动作并进入本地终态。其他设备拒接不是answeredElsewhere，不要沿用call.callpicked的“已在别处接听”文案；CallKit按真实结束语义处理。收到服务器结束通知后只做本地清理，不再回发call.endCall形成循环。
+
+所有通知只向各目标设备当前在线WebSocket投递，离线者不会收到，也没有额外VoIP取消推送或持久化通知重放。
+
+#### Connecting / Calling阶段：call.ended
+
+原主叫设备和胜出B设备都收到：
+
+```json
+{
+  "type": "call.ended",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "duration": 65
+  }
+}
+```
+
+duration为非负整数，单位秒，取整后的服务端时长；未设置connected_at时为0。当前尚无媒体就绪入口给connected_at赋值，通常会是0，不能从接听成功就推断产生了通话时长。Ringing阶段的五种通知不含duration，不要把缺字段视为协议错误。
+
+此阶段没有额外call.callrefuseAccepted，发起者也收到call.ended和自己的call.endCall.result。双方停止本地采集/播放、关闭媒体连接（若客户端已创建）、停止计时、清理UI并结束CallKit。该通知不包含挂断人或reason，不能区分哪一方主动挂断；也不发给B其他未胜出设备。
+
+#### 客户端本地状态与乱序规则
+
+推荐本地状态由客户端自行命名，如Ringing/Connecting/Ending/Ended；Ending不是服务端新增枚举。
+
+```text
+本机点击拒接/取消/挂断
+    → 本地立即停止响铃或媒体，进入Ending，发送一次call.endCall
+    → 收到成功结果或适用结束通知 → Ended
+
+收到对端/其他设备结束通知
+    → 按call_id本地清理 → Ended，不回发结束请求
+```
+
+- 统一维护以call_id为键的通话对象；请求结果用顶层call_id/request_id，通知用payload.call_id。
+- 结束处理必须本地幂等：相同通知、通知+成功响应都只清理一次；不重复完成CallKit action。
+- 已Ended后，迟到的call.answered或call.callpicked不能让通话回到Connecting。保留短期已结束ID用于去重；收到迟到PushKit仍须履行系统来电处理要求，再正确结束，不能简单忽略回调。
+- UI点击与CallKit结束动作统一到一次本地结束流程，避免产生两次请求。明确的输入错误修正后再提交；结果不确定时保持本地清理，不无限重放或自动恢复媒体。
+- 接听/结束的通知在解锁后投递，不保证不同线程/Worker上的全局到达顺序；客户端终态不能被迟到非终态覆盖。
+- 所有决定仍为进程内状态；多进程需让同一call_id进入拥有它的进程，当前没有跨进程通话路由/恢复。
+
+#### 异步落库与内存清理
+
+EndCall在记录锁内计算结束结果，锁外投递业务池 → CallService::finishCall → CallRepository::finishCall，更新app.call_records：
+
+| 字段 | 内容 |
+|---|---|
+| ended_at | 服务器结束时的实际日期时间，TIMESTAMPTZ |
+| connected_at | 若内存有接通时间则转换保存；否则不填，已有数据库值保留 |
+| duration_seconds | 单调时钟计算的整秒时长；未接通为0 |
+| end_reason | cancelled（A响铃时取消）/ refused（B响铃时拒接）/ hangup（Connecting或Calling结束） |
+
+数据库确认更新成功后，服务端独占Map锁并核对对象身份，再删除对应call_id。数据库失败、更新未确认或任务入队失败时保留CallEnded内存记录，当前没有自动重试。此保留记录不会重新进入响铃或可接听状态；重新发送call.endCall也不会自动重投落库任务。SQL允许相同结束数据任务再次写入，但这不等于客户端请求幂等。
+
+客户端不需要等待落库回执，也没有这样的回执接口。日志call_end_save_failed、call_end_save_not_confirmed、call_end_enqueue_failed由服务端排查；响应成功不证明历史记录已持久化。当前仍无自动超时结束、进程崩溃恢复和持久化任务队列。
+
+#### 联调验收
+
+1. B1响铃时拒接：B1收到确认，A收到refused，B2在线时收到refusedInOtherDevices，全部本地终止。
+2. A响铃时取消：A收到确认，所有在线B设备收到callerEndedTheCall。
+3. 接听进入Connecting后A或胜出B挂断：双方收到call.ended（当前通常duration=0）；其他B设备不能挂断。
+4. B1/B2并发拒接、或接听与拒接并发：只有一个合法终态/抢接转换先成功；重复结束失败不能使UI复活。
+5. 非参与用户、A其他设备、未胜出B设备在Connecting请求结束：拒绝，不改变原通话。
+6. 查询call_records，确认ended_at、duration_seconds、end_reason；正常数据库成功后内存记录删除。真实数据库约束/权限需在部署环境确认。
+7. 模拟数据库或队列失败：客户端仍结束，服务端日志报错并保留终态记录；不期待自动重试或新的客户端通知。
+
+本轮复核通过解析、结束通知、Service/Repository参数与任务清理的隔离检查；完整Linux构建、真实SQL执行和真机结束场景仍需验收。

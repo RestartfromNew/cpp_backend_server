@@ -77,3 +77,34 @@ std::vector<CallReceiverDevice> CallRepository::findReceiverDevices(const boost:
     }
     return devices; // 没有有效设备返回空列表；数据库错误继续抛出。
 }
+
+bool CallRepository::finishCall(const CallEndRecord& record) {
+    backend::logging::Scope operationLog{"CallRepository", "finishCall"};
+    const auto ended_us = std::chrono::duration_cast<std::chrono::microseconds>(
+        record.ended_at.time_since_epoch()).count();
+    std::string connected_us;
+    if (record.connected_at) {
+        connected_us = std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(
+            record.connected_at->time_since_epoch()).count());
+    }
+    const std::string parameters[] = {
+        boost::uuids::to_string(record.call_id), boost::uuids::to_string(record.caller_id),
+        boost::uuids::to_string(record.receiver_id), std::to_string(ended_us),
+        connected_us, std::to_string(record.duration.count()), record.end_reason};
+    ConnectionLease lease{pool_};
+    // 参数化单条UPDATE自动提交；相同任务重试可成功，不覆盖另一份已保存的结束结果。
+    const auto result = lease.connection().execute(R"(
+        UPDATE app.call_records
+        SET ended_at = TIMESTAMPTZ 'epoch' + $4::bigint * INTERVAL '1 microsecond',
+            connected_at = COALESCE(connected_at,
+                TIMESTAMPTZ 'epoch' + NULLIF($5::text, '')::bigint * INTERVAL '1 microsecond'),
+            duration_seconds = $6::bigint,
+            end_reason = $7::text
+        WHERE call_id = $1::uuid AND caller_id = $2::uuid AND receiver_id = $3::uuid
+          AND (ended_at IS NULL OR (
+              ended_at = TIMESTAMPTZ 'epoch' + $4::bigint * INTERVAL '1 microsecond'
+              AND duration_seconds = $6::bigint AND end_reason = $7::text))
+        RETURNING call_id
+    )", parameters);
+    return result.rowCount() == 1;
+}

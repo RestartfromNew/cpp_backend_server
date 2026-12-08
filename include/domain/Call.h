@@ -7,6 +7,7 @@
 #include <boost/uuid/uuid.hpp>
 #include <chrono>
 #include <optional>
+#include <string>
 #include <vector>
 #include "domain/ApnsBinding.h"
 
@@ -15,6 +16,17 @@ struct CallReceiverDevice {
     boost::uuids::uuid device_id{};
     std::vector<BindingRecord> voip_bindings;
 };
+// 结束时复制出的数据库任务数据；使用实际日期时间，不传steady_clock时间点。
+struct CallEndRecord {
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid caller_id{};
+    boost::uuids::uuid receiver_id{};
+    std::optional<std::chrono::system_clock::time_point> connected_at;
+    std::chrono::system_clock::time_point ended_at{};
+    std::chrono::seconds duration{0};
+    std::string end_reason; // cancelled / refused / hangup
+};
+
 enum class  CallState {
     Ringing,Connecting, CallEnded,Calling
 };

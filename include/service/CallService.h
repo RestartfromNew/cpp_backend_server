@@ -16,6 +16,7 @@ public:
         const boost::uuids::uuid& receiver_id, const std::string& call_type);
 
     std::vector<CallReceiverDevice> findReceiverDevices(const boost::uuids::uuid& user_id);
+    bool finishCall(const CallEndRecord& record);
 private:
     CallRepository& repository_;
 };

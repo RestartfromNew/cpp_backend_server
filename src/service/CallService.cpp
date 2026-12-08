@@ -23,3 +23,13 @@ std::vector<CallReceiverDevice> CallService::findReceiverDevices(const boost::uu
     if (user_id.is_nil()) throw std::invalid_argument("Receiver must be a non-nil UUID");
     return repository_.findReceiverDevices(user_id);
 }
+
+bool CallService::finishCall(const CallEndRecord& record) {
+    backend::logging::Scope operationLog{"CallService", "finishCall"};
+    if (record.call_id.is_nil() || record.caller_id.is_nil() || record.receiver_id.is_nil() ||
+        record.duration.count() < 0 || record.ended_at.time_since_epoch().count() <= 0 ||
+        (record.connected_at && *record.connected_at > record.ended_at) ||
+        (record.end_reason != "cancelled" && record.end_reason != "refused" && record.end_reason != "hangup"))
+        throw std::invalid_argument("Invalid call end record");
+    return repository_.finishCall(record);
+}

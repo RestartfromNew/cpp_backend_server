@@ -45,6 +45,14 @@ struct ParsedCallAnswer {
     boost::uuids::uuid receiver_device_id{};
 };
 
+// 结束操作的用户身份来自认证，device_id必须匹配当前Session。
+struct ParsedCallEnd {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid sender_id{};
+    boost::uuids::uuid sender_device_id{};
+};
+
 /** @brief 业务 JSON 路由/格式及 Session 绑定检查，构造 Task 和 Reply；没有 Session map 所有权，保持 switch 路由结构。 */
 class WebSocketDispatcher {
     public:
@@ -58,10 +66,14 @@ class WebSocketDispatcher {
     using AnswerCall = std::function<bool(const boost::uuids::uuid&,  // call_id
     const boost::uuids::uuid&,  // receiver_id
     const boost::uuids::uuid&   // receiver_device_id
+
 )>;
+    using EndCall = std::function<bool(const boost::uuids::uuid&,const boost::uuids::uuid&,const boost::uuids::uuid&)>;
     explicit WebSocketDispatcher(ServiceThreadPool &threadPool,AuthMiddleWare &AuthMiddleWare,SessionIdentityService &sessionIdentityService, AvatarUpload avatarUpload = {}, AlertPush alertPush = {});
-    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {});
+    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {});
 private:
+    std::optional<ParsedCallEnd> parseCallEnd(const nlohmann::json& payload,
+        const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallAnswer> parseCallAnswer(const nlohmann::json& payload,
         const boost::uuids::uuid& receiver_id, const Reply& reply) const;
     std::optional<ParsedCallRequest> parseCallRequest(const nlohmann::json& payload,

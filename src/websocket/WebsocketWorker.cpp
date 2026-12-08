@@ -568,7 +568,14 @@ void WebsocketWorker::handleReadable(int fd) {
                    const boost::uuids::uuid& receiver_id,
                    const boost::uuids::uuid& receiver_device_id) {
                 return pool_.answerNewCall(call_id, receiver_id, receiver_device_id);
-            }
+            },
+            [this](const boost::uuids::uuid& call_id,
+                  const boost::uuids::uuid& sender_id,
+                  const boost::uuids::uuid& sender_device_id) {
+               return pool_.EndCall(call_id, sender_id, sender_device_id);
+           }
+
+
         );
     }
 

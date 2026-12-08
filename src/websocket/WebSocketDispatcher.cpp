@@ -214,7 +214,8 @@ enum class WebsocketRouter {
     RequestUploadPermission,
     UnKnown,
     RequestCall,
-    AnswerCall
+    AnswerCall,
+    EndCall
 };
 WebsocketRouter parseType(const std::string& type) {
     if (type == "call.requestCall")
@@ -229,6 +230,8 @@ WebsocketRouter parseType(const std::string& type) {
         return WebsocketRouter::AckEnvelope;
     if (type == "user.upload_avatar")
         return WebsocketRouter::UploadAvatar;
+    if (type == "call.endCall")
+        return WebsocketRouter::EndCall;
     if (type == "call.answerCall")
         return WebsocketRouter::AnswerCall;
     if (type == "file.upload.request" || type == "file.upload.permission")
@@ -237,7 +240,7 @@ WebsocketRouter parseType(const std::string& type) {
 }
 WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload, AlertPush alertPush)
     : threadPool_(threadPool), AuthMiddleWare_(authMiddleWare), sessionIdentityService_(session_identity_service), avatarUpload_(std::move(avatarUpload)), alertPush_(std::move(alertPush)) {}
-void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall, AnswerCall answerCall) {
+void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall, AnswerCall answerCall, EndCall endCall) {
 
     nlohmann::json payload=std::move(frame["payload"]);
     if (!payload.is_object()) {
@@ -404,6 +407,39 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                 threadPool_.receiveTask(std::move(task));
             } catch (const std::exception&) {
                 reply(nlohmann::json{{"type", "call.answerCall.result"}, {"success", false},
+                    {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
+            }
+            return;
+        }
+
+        case WebsocketRouter::EndCall: {
+            Task task=[this,payload=std::move(payload),
+                authResult,session_user_id,session_device_id,reply,endCall]()mutable {
+                if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
+                const auto parsed = parseCallEnd(payload,
+                    std::get<boost::uuids::uuid>(authResult.result), reply);
+                if (!parsed) return;
+                nlohmann::json response{{"type", "call.endCall.result"}, {"success", false},
+                    {"request_id", boost::uuids::to_string(parsed->request_id)},
+                    {"call_id", boost::uuids::to_string(parsed->call_id)}};
+                try {
+                    if (!endCall) throw std::logic_error("Call end callback is not configured");
+                    const bool ended = endCall(parsed->call_id, parsed->sender_id, parsed->sender_device_id);
+                    response["success"] = ended;
+                    if (!ended) {
+                        response["error"] = {{"code", "call_end_unavailable"},
+                            {"message", "Call cannot be ended"}};
+                    }
+                } catch (const std::exception&) {
+                    response["error"] = {{"code", "call_end_failed"},
+                        {"message", "Unable to process call end"}};
+                }
+                reply(std::move(response));
+            };
+            try {
+                threadPool_.receiveTask(std::move(task));
+            } catch (const std::exception&) {
+                reply(nlohmann::json{{"type", "call.endCall.result"}, {"success", false},
                     {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
             }
             return;
@@ -757,6 +793,28 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
 
 
 }
+std::optional<ParsedCallEnd> WebSocketDispatcher::parseCallEnd(
+    const nlohmann::json& payload, const boost::uuids::uuid& sender_id, const Reply& reply) const {
+    ParsedCallEnd parsed{};
+    try {
+        if (!payload.is_object()) throw std::invalid_argument("Payload must be a JSON object");
+        parsed.sender_id = sender_id; // 不使用客户端提供的用户身份。
+        parsed.request_id = requireUuid(payload, "request_id");
+        parsed.call_id = requireUuid(payload, "call_id");
+        parsed.sender_device_id = requireUuid(payload, "device_id");
+        if (parsed.sender_id.is_nil() || parsed.request_id.is_nil() ||
+            parsed.call_id.is_nil() || parsed.sender_device_id.is_nil())
+            throw std::invalid_argument("Call end identifiers must be non-nil UUIDs");
+        return parsed;
+    } catch (const std::invalid_argument& error) {
+        nlohmann::json response{{"type", "call.endCall.result"}, {"success", false},
+            {"error", {{"code", "invalid_request"}, {"message", error.what()}}}};
+        if (!parsed.request_id.is_nil()) response["request_id"] = boost::uuids::to_string(parsed.request_id);
+        reply(std::move(response));
+        return std::nullopt;
+    }
+}
+
 std::optional<ParsedCallAnswer> WebSocketDispatcher::parseCallAnswer(
     const nlohmann::json& payload, const boost::uuids::uuid& receiver_id, const Reply& reply) const {
     ParsedCallAnswer parsed{};
@@ -1034,6 +1092,9 @@ bool WebSocketDispatcher::validateSessionRequest(
     if (type == "call.requestCall") {
         deviceField = "caller_device_id";
         responseType = "call.requestCall.result";
+    } else if (type == "call.endCall") {
+        deviceField = "device_id";
+        responseType = "call.endCall.result";
     } else if (type == "call.answerCall") {
         deviceField = "receiver_device_id";
         responseType = "call.answerCall.result";

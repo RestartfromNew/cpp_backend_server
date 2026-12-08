@@ -287,3 +287,127 @@ bool WebSocketPool::answerNewCall(const boost::uuids::uuid &call_id,const boost:
     }
     return true;
 }
+bool WebSocketPool::EndCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &sender_id,const boost::uuids::uuid &sender_device_id) {
+    std::shared_ptr<CallEntry> entry;
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it == CallMap.end()) return false;
+        entry = it->second;
+    }
+
+    bool caller_cancelled = false;
+    bool was_ringing = false;
+    boost::uuids::uuid caller_device_id{};
+    boost::uuids::uuid receiver_device_id{};
+    std::vector<boost::uuids::uuid> receiver_device_ids;
+    std::chrono::seconds duration{0};
+    CallEndRecord end_record{};
+    {
+        std::lock_guard lock(entry->mutex);
+        auto& call = entry->record;
+        if (call.call_state == CallState::CallEnded) return false;
+        was_ringing = call.call_state == CallState::Ringing;
+        if (!was_ringing && call.call_state != CallState::Connecting && call.call_state != CallState::Calling)
+            return false;
+
+        // A只能使用原主叫设备；响铃中的B可由任一目标设备拒接，接听后仅允许胜出设备挂断。
+        caller_cancelled = sender_id == call.caller_id && sender_device_id == call.caller_device_id;
+        bool receiver_allowed = false;
+        for (const auto& device : call.receiver_devices) {
+            receiver_device_ids.push_back(device.device_id);
+            if (sender_id == call.receiver_id && sender_device_id == device.device_id &&
+                (was_ringing || sender_device_id == call.receiver_device_id))
+                receiver_allowed = true;
+        }
+        if (!caller_cancelled && !receiver_allowed) return false;
+
+        caller_device_id = call.caller_device_id;
+        receiver_device_id = call.receiver_device_id;
+        call.callEnded_time = std::chrono::steady_clock::now();
+        call.duration = std::chrono::seconds{0};
+        if (!was_ringing && call.connected_at) {
+            call.duration = std::chrono::duration_cast<std::chrono::seconds>(
+                call.callEnded_time - *call.connected_at);
+        }
+        duration = call.duration;
+        end_record.call_id = call.call_id;
+        end_record.caller_id = call.caller_id;
+        end_record.receiver_id = call.receiver_id;
+        end_record.ended_at = std::chrono::system_clock::now();
+        end_record.duration = call.duration;
+        end_record.end_reason = was_ringing ? (caller_cancelled ? "cancelled" : "refused") : "hangup";
+        if (!was_ringing && call.connected_at) {
+            // 用单调时钟的实际经过时间还原日期；不把steady_clock时间点直接存入数据库。
+            end_record.connected_at = end_record.ended_at -
+                std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                    call.callEnded_time - *call.connected_at);
+        }
+        call.call_state = CallState::CallEnded;
+    } // 状态修改完成，下面的通知均在锁外发送。
+
+    // 锁外投递；结束通知不等待数据库，只有确认写入成功才清理CallMap。
+    try {
+        service_thread_pool_.receiveTask([this, entry, end_record] {
+            try {
+                if (!service_thread_pool_.callService.finishCall(end_record)) {
+                    backend::logging::Logger::write(backend::logging::Level::Error,
+                        "WebSocketPool", "call_end_save_not_confirmed");
+                    return; // 未找到记录或已有不同结束结果，保留内存供排查。
+                }
+                std::unique_lock lock(calls_mutex_);
+                const auto it = CallMap.find(end_record.call_id);
+                // 只删除此次任务对应的对象，避免误删同编号下的其他记录。
+                if (it != CallMap.end() && it->second == entry)
+                    CallMap.erase(it);
+            } catch (const std::exception&) {
+                backend::logging::Logger::write(backend::logging::Level::Error,
+                    "WebSocketPool", "call_end_save_failed");
+            }
+        });
+    } catch (const std::exception&) {
+        backend::logging::Logger::write(backend::logging::Level::Error,
+            "WebSocketPool", "call_end_enqueue_failed");
+    }
+
+    if (!was_ringing) {
+        const nlohmann::json ended{
+            {"type", "call.ended"},
+            {"payload", {{"call_id", boost::uuids::to_string(call_id)}, {"duration", duration.count()}}}
+        };
+        push_To_Device(caller_device_id, ended);
+        push_To_Device(receiver_device_id, ended);
+        return true;
+    }
+
+    // 拒接/取消操作的发起设备收到确认，B1或A只收到这一条确认。
+    const nlohmann::json accepted{
+        {"type", "call.callrefuseAccepted"},
+        {"payload", {{"call_id", boost::uuids::to_string(call_id)}}}
+    };
+    push_To_Device(sender_device_id, accepted);
+    if (caller_cancelled) {
+        // A取消尚未接听的电话，B的所有目标设备结束来电。
+        const nlohmann::json endedByCaller{
+            {"type", "call.callerEndedTheCall"},
+            {"payload", {{"call_id", boost::uuids::to_string(call_id)}}}
+        };
+        for (const auto& device_id : receiver_device_ids)
+            push_To_Device(device_id, endedByCaller);
+    } else {
+        const nlohmann::json refused{
+            {"type", "call.refused"},
+            {"payload", {{"call_id", boost::uuids::to_string(call_id)}}}
+        };
+        push_To_Device(caller_device_id, refused);
+        const nlohmann::json refusedElsewhere{
+            {"type", "call.refusedInOtherDevices"},
+            {"payload", {{"call_id", boost::uuids::to_string(call_id)}}}
+        };
+        for (const auto& device_id : receiver_device_ids) {
+            if (device_id != sender_device_id)
+                push_To_Device(device_id, refusedElsewhere);
+        }
+    }
+    return true;
+}

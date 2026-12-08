@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-12-07 (answer arbitration, caller/other-device events and post-answer client flow).
+Last updated: 2026-12-08 (ending calls, refusal/cancellation events, parsing and asynchronous persistence).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -2356,7 +2356,7 @@ No schema migration is needed. The application database role needs SELECT on exi
 
 A sends call.requestCall over the existing authenticated WebSocket. The server inserts app.call_records, queries B's active devices and active VoIP bindings, saves a process-local Pool record, then notifies online devices over WebSocket and queues APNs VoIP sends for offline devices through ServiceThreadPool.
 
-Initial invitations and call.answerCall are implemented; see section29.9. There are no reject/end, ringing ACK, status lookup, SDP/ICE or media-connected routes. Do not send proposed call.accept, call.end, call.ringing_ack or call.connected messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
+Initial invitations and call.answerCall are implemented; see section29.9. Refusal/cancellation/hangup now use call.endCall; see section29.10. There are no ringing ACK, status lookup, SDP/ICE or media-connected routes. Do not send proposed call.accept, call.end, call.ringing_ack or call.connected messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
 
 ### 29.2 Prepare the receiver
 
@@ -2448,7 +2448,7 @@ APNs uses the binding environment, apns-push-type=voip, apns-topic=<actualBundle
 2. Parse type and payload in the PushKit callback; use the supplied call_id as the CallKit UUID. Waking the app does not automatically connect WebSocket.
 3. Promptly report the incoming call to CallKit and correctly complete the PushKit callback. Do not wait for authentication, WebSocket or WebRTC first. Correctly handle duplicate/stale invitations according to PushKit/CallKit requirements rather than silently dropping the callback.
 4. **On an incoming VoIP push, the client must proactively establish or restore an authenticated WebSocket; do not wait until the user taps Answer.** PushKit wakes the app and delivers the invitation but does not create this connection. Reuse a working socket for the current account/device, or restore the appropriate credentials, refresh the access token if needed and complete the section18 handshake. Establish signaling in parallel with prompt CallKit reporting, never before reporting as a prerequisite. Later call.callpicked events require a registered online connection. Retry connection failures within the background execution time allowed by the system; receipt is not guaranteed. There is no call state lookup, missed-event replay or reconnect reconciliation endpoint.
-5. On answer, send call.answerCall through the authenticated WebSocket as described in section29.9. Reject/end routes remain unavailable. Complete CallKit actions correctly and provide local test cleanup; answer success means connecting, not connected media. PushKit calls do not use the ordinary alert Notification Service Extension/mutable-content path.
+5. On answer, send call.answerCall through the authenticated WebSocket as described in section29.9. Refusal/cancellation/hangup use call.endCall (section29.10). Complete CallKit actions correctly and provide local test cleanup; answer success means connecting, not connected media. PushKit calls do not use the ordinary alert Notification Service Extension/mutable-content path.
 6. Both notification transports should use one local call manager keyed by call_id. Clean up old-account UI and serialize new bindings on account switch. receiver_id is context, not an authentication credential.
 
 Do not send extra VoIP notifications to cancel calls, deliver chat or keep the app alive. Ordinary alert localization/badge instructions remain in section27.13. [Apple incoming VoIP guidance](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)
@@ -2475,11 +2475,11 @@ push_enqueued means queued to a socket Worker. apns_accepted means Apple returne
 ### 29.8 Current limits
 
 - Online is checked once; missing client ACK or a later disconnect does not trigger delayed VoIP fallback.
-- The30-second deadline is checked before VoIP sending and during answer arbitration; there is no timer-driven call termination, timeout broadcast or CallMap cleanup.
-- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation, busy policy, persistent push retry, media signaling and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
+- The30-second deadline is checked before VoIP sending and during answer arbitration; there is no timer-driven call termination or timeout broadcast; explicit ending cleans up CallMap only after confirmed persistence.
+- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation/refusal/hangup now use call.endCall. Busy policy, persistent push retry, media signaling and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
 - Current identity/device validation does not implement friendship/business call authorization checks.
 - A pre-send snapshot does not eliminate races with later cancellation, account switching or binding revocation; strict send fencing is not implemented.
-- Repeated tests accumulate in-memory and unfinished database records. Keep testing bounded. Restart clears process memory but does not end/delete persisted calls.
+- Explicit ending asynchronously saves the result and removes its Map entry on success. Missing ends, write failures or crashes may leave records; restart clears memory but does not reconcile database history.
 - Online and offline invitations have been confirmed by the user on devices. The new answer flow has isolated checks; full build and device acceptance for this flow remain required.
 
 
@@ -2530,7 +2530,7 @@ Pool checks that the authenticated user is the called user, the device was in th
 }
 ```
 
-Stop local ringing and show connecting; retain call_id. Complete the relevant CallKit action/audio-session handling correctly. Do not indicate connected media or start actual conversation timing. The server has selected a receiver device in memory but does not update database connected timestamps.
+Stop local ringing and show connecting; retain call_id. Complete the relevant CallKit action/audio-session handling correctly. Do not indicate connected media or start actual conversation timing. The server selects a receiver in memory; answer itself does not write the database. Ending later persists the connected timestamp only if one exists.
 
 ```json
 {
@@ -2589,4 +2589,151 @@ The server selects the winner, enqueues the caller/other-device events, then ret
 
 Use A+B1+B2 to test normal answer, simultaneous answers (one succeeds), expired answer, wrong participant/device and repeated answer actions. Verify A learns the winner and the other online B device dismisses its invitation. All actions must reach the process owning the call; this is not cross-process arbitration.
 
-No media-ready event, actual call timing, hangup broadcast or persisted connected timestamp exists yet. This update completes the answer-to-connecting workflow, not media establishment.
+No media-ready event or media signaling exists yet. Ending events, duration and asynchronous persistence are described in section29.10; answer success remains connecting, not media establishment.
+
+
+### 29.10 End, refuse or cancel a call: call.endCall (2026-12-08)
+
+#### Request
+
+Send this JSON text object directly on the authenticated WebSocket for A cancelling, B refusing, or either selected participant hanging up:
+
+```json
+{
+  "type": "call.endCall",
+  "authorization": "Bearer <CURRENT_ACTOR_ACCESS_TOKEN>",
+  "request_id": "99999999-9999-4999-8999-999999999999",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "device_id": "44444444-4444-4444-8444-444444444444"
+}
+```
+
+request_id identifies this end operation. All UUIDs must be valid/nonzero. call_id is the original call and device_id must match the socket identity. The field is **device_id**, not receiver_device_id or sender_device_id. User identity is authenticated; do not submit an actor ID, state, reason, timestamps or duration to control the decision.
+
+#### Server transitions and authorization
+
+| Current state | Allowed actor | Transition/reason |
+|---|---|---|
+| Ringing | Original A calling device | CallEnded / cancelled |
+| Ringing | Any original target B device | CallEnded / refused; ends the entire call |
+| Connecting / Calling | Original A device or winning B device | CallEnded / hangup |
+| CallEnded / missing / already removed | None | call_end_unavailable |
+
+Identity checks and mutation share the call's lock with answer arbitration. If refusal/cancellation wins first, answer fails. If answer wins first, subsequent end authorization uses Connecting rules, so other B devices cannot terminate the selected call. EndCall does not itself reject an expired ring_deadline: explicit cleanup of an expired-but-still-Ringing call can succeed.
+
+#### Request result
+
+```json
+{
+  "type": "call.endCall.result",
+  "success": true,
+  "request_id": "99999999-9999-4999-8999-999999999999",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+Success means the in-memory call was ended and synchronous notification enqueue handling completed, not peer delivery or database durability. Background persistence/queue failure does not change success to failure. Notifications may arrive before the result.
+
+```json
+{
+  "type": "call.endCall.result",
+  "success": false,
+  "request_id": "99999999-9999-4999-8999-999999999999",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "error": {"code": "call_end_unavailable", "message": "Call cannot be ended"}
+}
+```
+
+| Code | Handling |
+|---|---|
+| invalid_request | Fix missing/type/UUID/nonzero errors |
+| session_device_mismatch / device_do_not_match_session | Fix account/device/socket context |
+| Generic auth errors | Existing token handling; only explicit pre-processing auth rejection proves no end was attempted |
+| call_end_unavailable | Missing, ended, removed, unauthorized or invalid-state call; cannot distinguish causes |
+| call_end_failed | Callback/processing exception; state may already be terminal before notification failed |
+| server_busy | Task not accepted; correlation fields may be absent |
+
+Early parsing failures may omit request_id and auth may return type=error. **End requests are not idempotent**: repeating a successful request, even with the same request_id, generally returns unavailable. Do not retry forever or revive ended UI after duplicate failure. Response loss is ambiguous; there is no status lookup or missed-event replay.
+
+#### Ringing notifications by role
+
+| Action | Recipient | Exact type | Client behavior |
+|---|---|---|---|
+| B1 refuses | B1 | call.callrefuseAccepted | Confirm local refusal and dismiss |
+| B1 refuses | A's original device | call.refused | Stop ringback, show refusal |
+| B1 refuses | Other B target devices | call.refusedInOtherDevices | Dismiss as refused elsewhere |
+| A cancels | A's original device | call.callrefuseAccepted | Confirm local cancellation |
+| A cancels | All B target devices | call.callerEndedTheCall | Dismiss as caller cancellation |
+
+Match spelling/case exactly. call.callrefuseAccepted confirms either A's cancellation or B's refusal; interpret it using local role/pending action instead of always saying the called party refused.
+
+All five types share the same payload shape, for example:
+
+```json
+{
+  "type": "call.refusedInOtherDevices",
+  "payload": {"call_id": "66666666-6666-4666-8666-666666666666"}
+}
+```
+
+They contain no request_id, duration, reason or actor field. Read payload.call_id, stop ringing, clear pending answer and enter a terminal local state. Refused elsewhere is not answeredElsewhere; do not reuse the call.callpicked label/CallKit meaning. Receiving an end notification must not trigger another call.endCall request.
+
+These are online WebSocket events only, with no offline replay or extra VoIP cancellation push.
+
+#### Connecting / Calling notification
+
+Both the original calling device and winning B device receive:
+
+```json
+{
+  "type": "call.ended",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "duration": 65
+  }
+}
+```
+
+duration is a nonnegative integer in whole seconds. It is0 if connected_at was never set. The current server has no media-ready route that sets connected_at, so current tests normally return0; answer acceptance is not the duration start. Ringing notifications do not contain duration.
+
+There is no additional call.callrefuseAccepted in this phase. The sender receives call.ended and its call.endCall.result. Both ends stop media capture/playback, close any created media connection, stop timing and clean up UI/CallKit. No actor/reason is included and nonwinning B devices are not targeted.
+
+#### Local state and ordering
+
+Suggested local-only states include Ending and Ended; Ending is not a new server enum.
+
+```text
+Local refusal/cancel/hangup
+  → immediately stop local ringing/media, enter Ending, send one request
+  → applicable terminal notification or successful result → Ended
+
+Remote terminal notification
+  → match call_id, clean up locally, enter Ended; do not echo an end request
+```
+
+- Correlate results by top-level request_id/call_id; parse events through payload.call_id.
+- Make cleanup locally idempotent: event+result or repeated events must not finish a CallKit action twice.
+- Once Ended, late call.answered/call.callpicked cannot return the call to Connecting. Retain recently ended IDs for deduplication. Late PushKit still requires correct system call reporting/termination rather than silent callback dropping.
+- Coordinate UI and CallKit actions into a single outgoing request. Ambiguous network results do not justify restoring media or unlimited retries.
+- Notifications are sent after unlocking, with no global ordering across threads/Workers. Terminal local state must dominate late nonterminal events.
+- Calls remain process-local; all actions must reach their owning process.
+
+#### Asynchronous persistence
+
+EndCall snapshots the result under the record lock, then submits a ServiceThreadPool task calling CallService::finishCall → CallRepository::finishCall. The update writes ended_at (actual TIMESTAMPTZ), duration_seconds and end_reason (cancelled/refused/hangup), plus connected_at when available, preserving an existing database connected value.
+
+After confirmed database success, the task takes the Map write lock, verifies the same object is still stored, then removes that call_id. Write failure, unconfirmed update or enqueue failure retains the CallEnded entry. There is no automatic retry; repeating call.endCall does not resubmit persistence. SQL accepts identical end-data task retries, but that is not client request idempotency.
+
+No client persistence acknowledgment exists. Monitor call_end_save_failed, call_end_save_not_confirmed and call_end_enqueue_failed. Success response is not durable-history confirmation. Timer-driven termination, crash recovery and persistent tasks remain unavailable.
+
+#### Acceptance checks
+
+1. Ringing B1 refuses: B1 confirmation, A refused, online B2 refusedInOtherDevices.
+2. Ringing A cancels: A confirmation, online B devices callerEndedTheCall.
+3. Connecting winner/A hangs up: both get call.ended, typically duration0; nonwinner is denied.
+4. Concurrent refusal/answer respects the per-call lock; duplicate failures never revive UI.
+5. Wrong user, A's other device or nonwinning B device cannot end a selected call.
+6. Verify database ended_at/duration_seconds/end_reason and successful Map removal against actual schema constraints/permissions.
+7. Simulated DB/queue failures retain terminal entries and log errors without changing local cleanup; no automatic retry is promised.
+
+Isolated parsing, notification/persistence and Service/Repository parameter checks passed. Full Linux compilation, live SQL and device acceptance for ending remain deployment checks.
