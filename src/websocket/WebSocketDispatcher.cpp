@@ -213,8 +213,8 @@ enum class WebsocketRouter {
     UploadAvatar,
     RequestUploadPermission,
     UnKnown,
-    RequestCall
-
+    RequestCall,
+    AnswerCall
 };
 WebsocketRouter parseType(const std::string& type) {
     if (type == "call.requestCall")
@@ -229,13 +229,15 @@ WebsocketRouter parseType(const std::string& type) {
         return WebsocketRouter::AckEnvelope;
     if (type == "user.upload_avatar")
         return WebsocketRouter::UploadAvatar;
+    if (type == "call.answerCall")
+        return WebsocketRouter::AnswerCall;
     if (type == "file.upload.request" || type == "file.upload.permission")
         return WebsocketRouter::RequestUploadPermission;
     return WebsocketRouter::UnKnown;
 }
 WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload, AlertPush alertPush)
     : threadPool_(threadPool), AuthMiddleWare_(authMiddleWare), sessionIdentityService_(session_identity_service), avatarUpload_(std::move(avatarUpload)), alertPush_(std::move(alertPush)) {}
-void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall) {
+void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall, AnswerCall answerCall) {
 
     nlohmann::json payload=std::move(frame["payload"]);
     if (!payload.is_object()) {
@@ -370,6 +372,41 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                     {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
             }
             return; // 不能落入聊天消息分支。
+        }
+
+        case WebsocketRouter::AnswerCall: {
+            Task task=[this,payload=std::move(payload),
+                authResult,session_user_id,session_device_id,reply,answerCall]()mutable {
+                if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
+                const auto parsed = parseCallAnswer(payload,
+                    std::get<boost::uuids::uuid>(authResult.result), reply);
+                if (!parsed) return; // 解析错误已回复，不创建新的通话记录。
+                
+                nlohmann::json response{{"type", "call.answerCall.result"}, {"success", false},
+                    {"request_id", boost::uuids::to_string(parsed->request_id)},
+                    {"call_id", boost::uuids::to_string(parsed->call_id)}};
+                try {
+                    if (!answerCall) throw std::logic_error("Call answer callback is not configured");
+                    // Worker提供回调，在当前业务线程调用Pool的逐条加锁抢接接口。
+                    const bool accepted = answerCall(parsed->call_id,parsed->receiver_id, parsed->receiver_device_id);
+                    response["success"] = accepted;
+                    if (!accepted) {
+                        response["error"] = {{"code", "call_answer_unavailable"},
+                            {"message", "Call cannot be answered"}};
+                    }
+                } catch (const std::exception&) {
+                    response["error"] = {{"code", "call_answer_failed"},
+                        {"message", "Unable to process call answer"}};
+                }
+                reply(std::move(response));
+            };
+            try {
+                threadPool_.receiveTask(std::move(task));
+            } catch (const std::exception&) {
+                reply(nlohmann::json{{"type", "call.answerCall.result"}, {"success", false},
+                    {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
+            }
+            return;
         }
 
         case WebsocketRouter::NewTextMessage: {
@@ -720,6 +757,28 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
 
 
 }
+std::optional<ParsedCallAnswer> WebSocketDispatcher::parseCallAnswer(
+    const nlohmann::json& payload, const boost::uuids::uuid& receiver_id, const Reply& reply) const {
+    ParsedCallAnswer parsed{};
+    try {
+        if (!payload.is_object()) throw std::invalid_argument("Payload must be a JSON object");
+        parsed.receiver_id = receiver_id; // 不信任客户端传入的用户身份。
+        parsed.request_id = requireUuid(payload, "request_id");
+        parsed.call_id = requireUuid(payload, "call_id");
+        parsed.receiver_device_id = requireUuid(payload, "receiver_device_id");
+        if (parsed.receiver_id.is_nil() || parsed.request_id.is_nil() ||
+            parsed.call_id.is_nil() || parsed.receiver_device_id.is_nil())
+            throw std::invalid_argument("Call answer identifiers must be non-nil UUIDs");
+        return parsed;
+    } catch (const std::invalid_argument& error) {
+        nlohmann::json response{{"type", "call.answerCall.result"}, {"success", false},
+            {"error", {{"code", "invalid_request"}, {"message", error.what()}}}};
+        if (!parsed.request_id.is_nil()) response["request_id"] = boost::uuids::to_string(parsed.request_id);
+        reply(std::move(response));
+        return std::nullopt;
+    }
+}
+
 std::optional<ParsedCallRequest> WebSocketDispatcher::parseCallRequest(
     const nlohmann::json& payload, const boost::uuids::uuid& caller_id, const Reply& reply) const {
     ParsedCallRequest parsed{};
@@ -975,6 +1034,9 @@ bool WebSocketDispatcher::validateSessionRequest(
     if (type == "call.requestCall") {
         deviceField = "caller_device_id";
         responseType = "call.requestCall.result";
+    } else if (type == "call.answerCall") {
+        deviceField = "receiver_device_id";
+        responseType = "call.answerCall.result";
     } else if (type == "chat.newTextMessage") {
         deviceField = "sender_device_id";
         responseType = "newTextMessage.result";

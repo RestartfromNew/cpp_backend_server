@@ -392,6 +392,7 @@ void ApnsService::sendNotification(const std::string& token, Environment environ
     {
         std::lock_guard lock{provider_token_mutex_};
         const auto now = std::chrono::system_clock::now();
+        bool regenerated = false;
         if (provider_token_.empty() || now < provider_token_created_at_ ||
             now - provider_token_created_at_ >= std::chrono::minutes{40}) {
             using Bio = std::unique_ptr<BIO, decltype(&BIO_free)>;
@@ -415,6 +416,26 @@ void ApnsService::sendNotification(const std::string& token, Environment environ
             OPENSSL_cleanse(pem.data(), pem.size());
             OPENSSL_cleanse(data, static_cast<std::size_t>(length));
             provider_token_created_at_ = now;
+            regenerated = true;
+        }
+        // 诊断实际签出的iat，不打印JWT、私钥、账号或手机token。
+        // 日志失败不改变原发送流程；decode仅检查本机刚生成的JWT，不作为外部身份验证。
+        try {
+            const auto decoded = jwt::decode(provider_token_);
+            const auto claims = nlohmann::json::parse(decoded.get_payload());
+            const auto issued_at = claims.at("iat").get<std::int64_t>();
+            const auto current_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                now.time_since_epoch()).count();
+            const auto cache_seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                now - provider_token_created_at_).count();
+            backend::logging::Logger::write(backend::logging::Level::Info,
+                "ApnsService", "apns_provider_time",
+                {{"now_unix", current_seconds}, {"iat_unix", issued_at},
+                 {"cache_age_seconds", cache_seconds}, {"regenerated", regenerated},
+                 {"kind", voip ? "voip" : "alert"}});
+        } catch (const std::exception&) {
+            backend::logging::Logger::write(backend::logging::Level::Warn,
+                "ApnsService", "apns_provider_time_decode_failed");
         }
         authorization = "authorization: bearer " + provider_token_;
     }

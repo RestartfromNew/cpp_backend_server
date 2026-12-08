@@ -124,7 +124,8 @@ private:
     static bool allowed(std::string_view key) noexcept {
         constexpr std::string_view keys[] = {"operation", "operation_id", "elapsed_us", "outcome",
             "status", "code", "kind", "worker_id", "session_id", "fd", "count", "rows",
-            "bytes", "attempt", "opcode", "port", "success", "reason", "pending", "method"};
+            "bytes", "attempt", "opcode", "port", "success", "reason", "pending", "method",
+            "now_unix", "iat_unix", "cache_age_seconds", "regenerated"};
         for (const auto entry : keys) if (key == entry) return true;
         return false;
     }

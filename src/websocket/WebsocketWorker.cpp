@@ -563,6 +563,11 @@ void WebsocketWorker::handleReadable(int fd) {
             [this](const CallRecord& record, std::vector<CallReceiverDevice> devices) {
                 // 业务线程调用；Pool内部加锁，不在这里访问Worker的Session。
                 pool_.createNewCall(record, std::move(devices));
+            },
+            [this](const boost::uuids::uuid& call_id,
+                   const boost::uuids::uuid& receiver_id,
+                   const boost::uuids::uuid& receiver_device_id) {
+                return pool_.answerNewCall(call_id, receiver_id, receiver_device_id);
             }
         );
     }

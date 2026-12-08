@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-12-07 (call requests, online invitations, offline VoIP and client integration guidance).
+Last updated: 2026-12-07 (answer arbitration, caller/other-device events and post-answer client flow).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -2356,7 +2356,7 @@ No schema migration is needed. The application database role needs SELECT on exi
 
 A sends call.requestCall over the existing authenticated WebSocket. The server inserts app.call_records, queries B's active devices and active VoIP bindings, saves a process-local Pool record, then notifies online devices over WebSocket and queues APNs VoIP sends for offline devices through ServiceThreadPool.
 
-Only initial incoming notification is implemented. There are no accept/reject/end, ringing ACK, status lookup, SDP/ICE or media-connected routes. Do not send proposed call.accept, call.end, call.ringing_ack or call.connected messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
+Initial invitations and call.answerCall are implemented; see section29.9. There are no reject/end, ringing ACK, status lookup, SDP/ICE or media-connected routes. Do not send proposed call.accept, call.end, call.ringing_ack or call.connected messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
 
 ### 29.2 Prepare the receiver
 
@@ -2447,8 +2447,8 @@ APNs uses the binding environment, apns-push-type=voip, apns-topic=<actualBundle
 1. Enable Push Notifications and the Voice over IP background mode, configure CallKit and retain a PKPushRegistry registered for .voIP. Background call audio also needs the Audio background mode.
 2. Parse type and payload in the PushKit callback; use the supplied call_id as the CallKit UUID. Waking the app does not automatically connect WebSocket.
 3. Promptly report the incoming call to CallKit and correctly complete the PushKit callback. Do not wait for authentication, WebSocket or WebRTC first. Correctly handle duplicate/stale invitations according to PushKit/CallKit requirements rather than silently dropping the callback.
-4. Restore authenticated signaling in parallel. There is no call status lookup/reconnect reconciliation endpoint yet.
-5. Accept/reject/end actions cannot yet reach the server. Complete CallKit actions correctly, keep the UI explicitly in test mode and provide local termination/timeout cleanup; never indicate a real connected media call. PushKit calls do not use the ordinary alert Notification Service Extension/mutable-content path.
+4. **On an incoming VoIP push, the client must proactively establish or restore an authenticated WebSocket; do not wait until the user taps Answer.** PushKit wakes the app and delivers the invitation but does not create this connection. Reuse a working socket for the current account/device, or restore the appropriate credentials, refresh the access token if needed and complete the section18 handshake. Establish signaling in parallel with prompt CallKit reporting, never before reporting as a prerequisite. Later call.callpicked events require a registered online connection. Retry connection failures within the background execution time allowed by the system; receipt is not guaranteed. There is no call state lookup, missed-event replay or reconnect reconciliation endpoint.
+5. On answer, send call.answerCall through the authenticated WebSocket as described in section29.9. Reject/end routes remain unavailable. Complete CallKit actions correctly and provide local test cleanup; answer success means connecting, not connected media. PushKit calls do not use the ordinary alert Notification Service Extension/mutable-content path.
 6. Both notification transports should use one local call manager keyed by call_id. Clean up old-account UI and serialize new bindings on account switch. receiver_id is context, not an authentication credential.
 
 Do not send extra VoIP notifications to cancel calls, deliver chat or keep the app alive. Ordinary alert localization/badge instructions remain in section27.13. [Apple incoming VoIP guidance](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)
@@ -2475,9 +2475,118 @@ push_enqueued means queued to a socket Worker. apns_accepted means Apple returne
 ### 29.8 Current limits
 
 - Online is checked once; missing client ACK or a later disconnect does not trigger delayed VoIP fallback.
-- The30-second deadline is checked before VoIP sending; there is no timer-driven call termination, timeout broadcast or CallMap cleanup.
-- No multi-device answer winner, caller cancellation, busy policy, persistent push retry, media signaling or reconnect state recovery exists. Locally clean up test UI; do not simulate cancellation with another VoIP push.
+- The30-second deadline is checked before VoIP sending and during answer arbitration; there is no timer-driven call termination, timeout broadcast or CallMap cleanup.
+- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation, busy policy, persistent push retry, media signaling and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
 - Current identity/device validation does not implement friendship/business call authorization checks.
 - A pre-send snapshot does not eliminate races with later cancellation, account switching or binding revocation; strict send fencing is not implemented.
 - Repeated tests accumulate in-memory and unfinished database records. Keep testing bounded. Restart clears process memory but does not end/delete persisted calls.
-- Validation so far is isolated/mocked. Full Linux build, real database and real-device end-to-end acceptance remain deployment checks.
+- Online and offline invitations have been confirmed by the user on devices. The new answer flow has isolated checks; full build and device acceptance for this flow remain required.
+
+
+### 29.9 Answer request and post-answer client flow
+
+The implemented flow now covers answer arbitration, notifying A of the winning device and dismissing other online B devices. The resulting state is Connecting; SDP/ICE and media-connected signaling are not implemented.
+
+Required client sequence:
+
+```text
+PushKit VoIP received
+    ├─ Promptly report incoming call to CallKit and complete the PushKit callback
+    └─ Proactively restore authenticated WebSocket for the called account
+          ↓
+       Handshake succeeds; process call.incoming / call.answered / call.callpicked
+          ↓
+       User answers → send call.answerCall on this socket
+```
+
+Reuse an existing valid socket. If the user answers before authentication completes, keep one pending answer action and submit it once ready. Connection failure is not answer success. Other B devices must also reconnect proactively after VoIP wakeup to receive call.callpicked. **Connection establishment enables future event delivery, but does not replay an answer decision that happened before registration.** Local timeout/cleanup remains necessary; do not send extra VoIP pushes for cancellation.
+
+#### B sends call.answerCall
+
+After PushKit wakeup, promptly report the incoming CallKit call and restore an authenticated WebSocket in parallel. If the user answers before signaling is ready, retain one pending answer action and send it once the socket is authenticated. Do not create a second call.
+
+```json
+{
+  "type": "call.answerCall",
+  "authorization": "Bearer <B_ACCESS_TOKEN>",
+  "request_id": "88888888-8888-4888-8888-888888888888",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "receiver_device_id": "44444444-4444-4444-8444-444444444444"
+}
+```
+
+Send this object directly, without an internal server wrapper. request_id is a fresh nonzero UUID for this answer operation, not A's original request ID. call_id is the existing invitation ID. receiver_device_id must match B's current socket identity. Do not supply caller identity or receiver_id: the receiver user is taken from authentication.
+
+Pool checks that the authenticated user is the called user, the device was in the original target list, the call is Ringing and its30-second deadline has not passed. These checks and the transition to Connecting are atomic under that call's lock in one process.
+
+#### B receives its result
+
+```json
+{
+  "type": "call.answerCall.result",
+  "success": true,
+  "request_id": "88888888-8888-4888-8888-888888888888",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+Stop local ringing and show connecting; retain call_id. Complete the relevant CallKit action/audio-session handling correctly. Do not indicate connected media or start actual conversation timing. The server has selected a receiver device in memory but does not update database connected timestamps.
+
+```json
+{
+  "type": "call.answerCall.result",
+  "success": false,
+  "request_id": "88888888-8888-4888-8888-888888888888",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "error": {"code": "call_answer_unavailable", "message": "Call cannot be answered"}
+}
+```
+
+| Code | Meaning/action |
+|---|---|
+| invalid_request | Fix missing/malformed/nonzero UUID fields |
+| session_device_mismatch / device_do_not_match_session | Check authenticated account/device/socket context |
+| Generic auth errors | Use existing token handling; only explicit pre-processing auth rejection establishes that this attempt did not run |
+| call_answer_unavailable | Missing call, wrong participant/device, expired or no longer Ringing; not proof of another-device acceptance |
+| call_answer_failed | Callback/processing exception; state might already have changed before a notification failed |
+| server_busy | Task enqueue failed; correlation fields may be absent |
+
+Answer retries are not idempotent: the winning device resubmitting also gets unavailable because the state is already Connecting. Serialize UI/CallKit answer actions, prevent repeated taps and never replace a known success with a duplicate-request failure. A timeout/disconnection is ambiguous and no state lookup exists. Do not retry indefinitely or create a replacement call automatically. Only a specific other-device event establishes answeredElsewhere; otherwise use appropriate generic local test cleanup.
+
+#### A receives call.answered
+
+```json
+{
+  "type": "call.answered",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "receiver_device_id": "44444444-4444-4444-8444-444444444444"
+  }
+}
+```
+
+Only A's original calling device is targeted. Match call_id, stop ringback, store the winning receiver_device_id and show connecting. Future media signaling should target that device, but no offer/answer/ICE forwarding routes currently exist.
+
+#### Other online B devices receive call.callpicked
+
+Use the exact event spelling call.callpicked:
+
+```json
+{
+  "type": "call.callpicked",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "receiver_device_id": "44444444-4444-4444-8444-444444444444"
+  }
+}
+```
+
+Dismiss the matching local invitation; report the CallKit call ended with answeredElsewhere. The device ID identifies the winner. This event uses WebSocket only, with no VoIP cancellation or offline persistence. A disconnected device cannot currently reconcile missed events after reconnecting and needs local cleanup.
+
+#### Ordering and acceptance tests
+
+The server selects the winner, enqueues the caller/other-device events, then returns the winner's result. Arrival ordering across sockets/Workers is not guaranteed. Handle events/results independently by call_id, deduplicate, and do not wait for every other device to dismiss before showing connecting. Notification failure does not roll back arbitration.
+
+Use A+B1+B2 to test normal answer, simultaneous answers (one succeeds), expired answer, wrong participant/device and repeated answer actions. Verify A learns the winner and the other online B device dismisses its invitation. All actions must reach the process owning the call; this is not cross-process arbitration.
+
+No media-ready event, actual call timing, hangup broadcast or persisted connected timestamp exists yet. This update completes the answer-to-connecting workflow, not media establishment.

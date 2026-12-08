@@ -159,14 +159,19 @@ void WebSocketPool::createNewCall(const CallRecord & call_record, std::vector<Ca
             {"receiver_id", boost::uuids::to_string(record.receiver_id)}
         }}
     };
+    // 新记录在发布到Map之前初始化，不需要记录锁；保留record作为此次通知的本地快照。
+    auto entry = std::make_shared<CallEntry>();
+    entry->record = record;
+    {
+        std::unique_lock lock(calls_mutex_);
+        const auto [it, inserted] = CallMap.emplace(record.call_id, entry);
+        if (!inserted) return; // 已保存的通话不重复通知。
+    }
     std::vector<boost::uuids::uuid> online_devices;
     std::vector<BindingRecord> offline_bindings;
     {
-        std::lock_guard<std::mutex> lock(mutex_);
-        const auto [it, inserted] = CallMap.emplace(record.call_id, std::move(record));
-        if (!inserted) return; // 已保存的通话不重复通知。
-        // record已移入Map，从Map里的记录读取设备。
-        for (const auto& device : it->second.receiver_devices) {
+        std::lock_guard<std::mutex> lock(mutex_); // 这里只保护在线目录，不保护通话Map。
+        for (const auto& device : record.receiver_devices) {
             const auto online = online_connections_.find(device.device_id);
             if (online != online_connections_.end() && online->second.user_id == call_record.receiver_id) {
                 online_devices.push_back(device.device_id);
@@ -189,17 +194,27 @@ void WebSocketPool::createNewCall(const CallRecord & call_record, std::vector<Ca
         try {
             service_thread_pool_.receiveTask([this, call_id = call_record.call_id, binding] {
                 try {
-                    CallRecord current{};
                     {
                         std::lock_guard<std::mutex> lock(mutex_);
-                        const auto it = CallMap.find(call_id);
-                        if (stopping || !initialized_ || it == CallMap.end() ||
-                            it->second.call_state != CallState::Ringing ||
-                            std::chrono::steady_clock::now() >= it->second.ring_deadline)
-                            return; // 排队期间通话可能已接听、取消或超时。
-                        current = it->second;
+                        if (stopping || !initialized_) return;
                     }
-                    // APNs是网络请求，发送时不持有Pool的锁。
+                    std::shared_ptr<CallEntry> current_entry;
+                    {
+                        std::shared_lock lock(calls_mutex_); // 多个通话可以同时查找。
+                        const auto it = CallMap.find(call_id);
+                        if (it == CallMap.end()) return;
+                        current_entry = it->second;
+                    } // 释放Map锁；shared_ptr保证记录在本次使用期间仍然存在。
+                    CallRecord current{};
+                    {
+                        std::lock_guard lock(current_entry->mutex); // 只锁这一通电话。
+                        const auto& current_record = current_entry->record;
+                        if (current_record.call_state != CallState::Ringing ||
+                            std::chrono::steady_clock::now() >= current_record.ring_deadline)
+                            return; // 排队期间通话可能已接听、取消或超时。
+                        current = current_record;
+                    }
+                    // APNs是网络请求，发送时Map锁、记录锁和在线目录锁都已释放。
                     service_thread_pool_.apnsService.sendVoIP(binding.apns_token, binding.environment, current);
                 } catch (const std::exception&) {
                     backend::logging::Logger::write(backend::logging::Level::Error,
@@ -216,4 +231,59 @@ void WebSocketPool::createNewCall(const CallRecord & call_record, std::vector<Ca
                  {"device_id", boost::uuids::to_string(binding.device_id)}});
         }
     }
+}
+bool WebSocketPool::answerNewCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &receiver_id,const boost::uuids::uuid &receiver_device_id) {
+    std::shared_ptr<CallEntry> entry;
+    // 第一把锁：保护Map查找，允许其他线程同时查找。
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it == CallMap.end()) return false;
+        entry = it->second;
+    } // Map锁释放
+
+    boost::uuids::uuid caller_device_id{};
+    std::vector<boost::uuids::uuid> other_device_ids;
+    {
+        std::lock_guard lock(entry->mutex);
+        auto& call = entry->record;
+        if (call.receiver_id != receiver_id) return false;
+        if (call.call_state != CallState::Ringing) return false;
+        if (std::chrono::steady_clock::now() >= call.ring_deadline) return false;
+
+        // receiver_devices是vector，逐项查找接听设备。
+        bool device_found = false;
+        for (const auto& device : call.receiver_devices) {
+            if (device.device_id == receiver_device_id)
+                device_found = true;
+            else
+                other_device_ids.push_back(device.device_id);
+        }
+        if (!device_found) return false;
+
+        caller_device_id = call.caller_device_id;
+        // 检查和修改在同一把记录锁内，只有一个设备能从Ringing进入Connecting。
+        call.receiver_device_id = receiver_device_id;
+        call.call_state = CallState::Connecting;
+    } // 先释放记录锁，再构造并投递通知。
+
+    const nlohmann::json toCaller{
+        {"type", "call.answered"},
+        {"payload", {
+            {"call_id", boost::uuids::to_string(call_id)},
+            {"receiver_device_id", boost::uuids::to_string(receiver_device_id)}
+        }}
+    };
+    const nlohmann::json toOtherDevice{
+        {"type", "call.callpicked"},
+        {"payload", {
+            {"call_id", boost::uuids::to_string(call_id)},
+            {"receiver_device_id", boost::uuids::to_string(receiver_device_id)}
+        }}
+    };
+    push_To_Device(caller_device_id, toCaller);
+    for (const auto& device_id : other_device_ids) {
+        push_To_Device(device_id, toOtherDevice);
+    }
+    return true;
 }

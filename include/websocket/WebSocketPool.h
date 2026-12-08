@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 #include <queue>
 #include <thread>
 #include <vector>
@@ -56,6 +58,7 @@ class WebSocketPool {
     // HTTP/owner threads only; never wait from a WebSocket worker.
     bool closeSession(const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
     void createNewCall(const CallRecord & call_record, std::vector<CallReceiverDevice> receiver_devices);
+    bool answerNewCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &receiver_id,const boost::uuids::uuid &receiver_device_id);
 
 private:
     //device_id 和worker的归谁关系
@@ -71,7 +74,14 @@ private:
     bool stopping = true;
     std::size_t next_worker_ = 0;
     SessionIdentityService &sessionIdentityService_;
-    std::unordered_map<boost::uuids::uuid,CallRecord> CallMap;
+    // 锁只属于Pool的内存管理，不放入各层传递的CallRecord。
+    struct CallEntry {
+        std::mutex mutex; // 只保护这一通电话的record。
+        CallRecord record;
+    };
+    // 查找用shared_lock；插入/删除用unique_lock。取得shared_ptr后先释放Map锁，再锁记录。
+    std::shared_mutex calls_mutex_;
+    std::unordered_map<boost::uuids::uuid, std::shared_ptr<CallEntry>> CallMap;
 
 };
 

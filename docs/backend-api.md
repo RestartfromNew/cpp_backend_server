@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-12-07（新增通话请求、在线来电、离线VoIP及客户端联调指导）。
+更新时间：2026-12-07（新增接听抢接、主叫与其他设备通知及客户端接听流程）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -2492,7 +2492,7 @@ curl -i --max-time 10 \
 
 当前实现：A通过已有WebSocket发起请求 → 创建app.call_records → 查询B的有效设备和有效VoIP绑定 → Pool保存内存通话 → 在线设备收到WebSocket来电，离线设备通过业务线程池发送APNs VoIP。
 
-本节是当前实现的协议，不代表完整通话已完成。尚无接听、拒接、挂断、响铃确认、状态查询、SDP/ICE转发、媒体连接就绪接口。不要自行发送call.accept、call.end、call.ringing_ack或call.connected并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
+本节是当前实现的协议，不代表完整通话已完成。接听接口call.answerCall已接入，见第29.9节；尚无拒接、挂断、响铃确认、状态查询、SDP/ICE转发、媒体连接就绪接口。不要自行发送call.accept、call.end、call.ringing_ack或call.connected并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
 
 第27.11节原有“只测试普通通知”描述限于普通alert测试；现在新增本节VoIP来电通知测试，普通消息协议不变。
 
@@ -2618,8 +2618,8 @@ caller_id从认证结果获取，不接受客户端指定身份。UUID字段必�
 1. Xcode启用Push Notifications及Background Modes中的Voice over IP；配置CallKit，持有PKPushRegistry并注册.voIP。后台实际通话音频另需Audio后台模式。
 2. PushKit回调中解析type及payload，使用现有call_id作为CallKit UUID，不另生成一个无法关联的通话编号。PushKit唤醒不等于WebSocket自动连接。
 3. 按Apple要求及时调用reportNewIncomingCall并正确完成PushKit completion；不要先等待登录、查库、建立WebSocket或WebRTC握手再报告。对重复/陈旧来电也需正确履行PushKit/CallKit处理要求，不能简单忽略回调。
-4. 并行恢复账号上下文和认证WebSocket。当前还没有通话状态查询接口，无法通过重连自动确认这条通话是否仍有效；不要自行编造状态查询请求。
-5. 当前没有accept/reject/end接口，CallKit上的接听、拒接、结束只能按测试UI处理：不能向用户显示已经建立真实通话。测试实现必须正确完成CallKit action，并提供本地结束/超时清理，避免弹窗一直保留。VoIP通知由PushKit+CallKit处理，不依赖普通通知的Notification Service Extension或mutable-content。
+4. **客户端收到VoIP来电后，必须主动建立或恢复与服务器的认证WebSocket，不要等用户点击接听才开始建连。** PushKit只负责唤醒和递送来电，不会自动创建WebSocket。若已有当前账号、当前设备的可用连接则复用；否则恢复对应账号凭据，必要时先刷新Access Token，再按第18节完成握手。及时报告CallKit与建连应并行进行，不能等待建连后才报告来电。服务器只能通过已注册的在线连接发送call.callpicked等后续通知；建连失败时按系统允许的后台执行时间有限重连，不得假定通知一定送达。当前没有通话状态查询、离线通知补取或重连状态核对接口，已错过的通知不会因建连而自动重放。
+5. 用户接听时通过已认证WebSocket发送call.answerCall，处理顺序见第29.9节。拒接、结束尚无服务端接口；正确完成CallKit action并提供本地测试清理。接听成功只进入连接中，不能表示媒体已接通。VoIP通知由PushKit+CallKit处理，不依赖普通通知的Notification Service Extension或mutable-content。
 6. 本地维护以call_id为键的统一来电管理，在线/离线入口交给同一套逻辑；切号时清理旧账号来电UI、串行登记新账号绑定。通知中的receiver_id是账号核对信息，不是认证凭证。
 
 普通新消息通知的本地化、角标、mutable-content规则仍见第27.13节，不套用于本节VoIP来电。Apple接收成功并不保证手机展示；VoIP只用于真实来电，不能用作取消、聊天或保活通知。参见[Apple PushKit来电处理](https://developer.apple.com/documentation/pushkit/responding-to-voip-notifications-from-pushkit)。
@@ -2655,9 +2655,138 @@ sudo journalctl -u cpp-backend-test.service -f -o cat
 ### 29.8 当前限制与测试收尾
 
 - Pool仅在创建时判断在线。看似在线却收不到、在线判断后断线，目前不会转VoIP；没有送达ACK和延迟补发。
-- 服务端设置30秒响铃截止时间，但目前只在VoIP执行前检查；没有定时结束、超时广播或自动清理CallMap。不能认为30秒后服务器会通知结束。
-- 没有B多设备抢接、其他设备取消、主叫取消、断线恢复、通话忙线、持久化推送重试或SDP/ICE转发。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
+- 服务端设置30秒响铃截止时间，目前在VoIP执行前及接听抢接时检查；没有定时结束、超时广播或自动清理CallMap。不能认为30秒后服务器会通知结束。
+- 已实现单进程内B多设备抢接及其他在线设备的call.callpicked通知；仍无主叫取消、断线恢复、通话忙线、持久化推送重试或SDP/ICE转发。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
 - 当前没有通话业务级好友/忙线检查；调用者身份和设备有效性检查不能代替这些规则。
 - VoIP任务发送前检查通话快照，不保证检查到APNs发送之间的状态变化完全无竞争；绑定也可能在查库后发生切号或撤销，本轮不具备严格发送栅栏。
 - 每次请求会创建新的数据库记录；反复测试会积累CallMap及未结束数据库记录。测试量保持有限，完成后结束客户端UI；服务重启清空内存，但不会自动结束/删除数据库通话记录。
-- 目前通过的是隔离模拟检查，未完成完整Linux构建、真实数据库及真机端到端验收。客户端对照本节完成在线、离线两条路径后，再开发接听/挂断与媒体协商。
+- 目前通过的是隔离模拟检查，未完成完整Linux构建、真实数据库及真机端到端验收。在线WebSocket及离线VoIP来电已由用户真机确认；本次接听流程仍需真机验收，挂断与媒体协商待实现。
+
+
+### 29.9 接听接口与接听后的客户端流程
+
+**现在可以测试“B接听抢接成功 → A获知接听设备 → B其他在线设备关闭弹窗”。成功状态是Connecting（连接中），还没有SDP/ICE转发或音视频接通。**
+
+B从call.incoming中保存call_id。若由PushKit唤醒，先按第29.6节及时报告CallKit，并行恢复认证WebSocket；用户提前点击接听时，本地保存待接听动作，待连接认证可用后发送一次请求，不要重新调用call.requestCall。
+
+客户端实现顺序应为：
+
+```text
+收到PushKit VoIP
+    ├─ 及时向CallKit报告来电，并正确完成PushKit回调
+    └─ 主动恢复当前被叫账号的认证WebSocket（已有可用连接则复用）
+          ↓
+       握手成功，启用call.incoming / call.answered / call.callpicked事件处理
+          ↓
+       用户点击接听 → 通过该连接发送call.answerCall
+```
+
+用户若在握手完成前点击接听，只保留一个待发送动作，连接认证完成后发送一次；连接失败不能显示接听成功。其他B设备也应在VoIP唤醒后主动建连，才能及时收到call.callpicked并结束自身来电。**建立连接只能让设备具备接收后续通知的条件，不保证补收到建连前已发生的抢接结果**；当前仍需要本地超时和清理，不能用额外VoIP推送替代取消通知。
+
+#### B发送call.answerCall
+
+消息本身为WebSocket文本JSON，字段在顶层：
+
+```json
+{
+  "type": "call.answerCall",
+  "authorization": "Bearer <B_ACCESS_TOKEN>",
+  "request_id": "88888888-8888-4888-8888-888888888888",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "receiver_device_id": "44444444-4444-4444-8444-444444444444"
+}
+```
+
+| 字段 | 要求 |
+|---|---|
+| request_id | 本次接听操作的非零UUID，独立于A发起来电时的请求编号 |
+| call_id | 沿用来电通知中的通话编号，不新建 |
+| receiver_device_id | 当前B设备的有效UUID，必须匹配当前WebSocket Session |
+| authorization | B当前账号的Access Token；不能使用A的Token |
+
+不需要发送receiver_id、caller_id、caller_device_id或call_type。receiver_id从认证结果取；Pool还会确认当前用户是原通话被叫、接听设备在该通话创建时的有效设备列表中、状态仍是Ringing且未到30秒截止时间。单进程内这些检查和Ringing→Connecting更新在同一条通话锁内完成，只有一个设备成功。
+
+#### B接听设备收到结果
+
+```json
+{
+  "type": "call.answerCall.result",
+  "success": true,
+  "request_id": "88888888-8888-4888-8888-888888888888",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+B成功后停止本机响铃，切到“正在连接”，保留该call_id和本机设备身份。按CallKit规则完成接听action及后续音频会话管理；不要显示已建立媒体，也不要开始按实际通话计时。此时Pool已记录胜出设备，尚未写数据库接通时间。
+
+失败示例：
+
+```json
+{
+  "type": "call.answerCall.result",
+  "success": false,
+  "request_id": "88888888-8888-4888-8888-888888888888",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "error": {
+    "code": "call_answer_unavailable",
+    "message": "Call cannot be answered"
+  }
+}
+```
+
+| error.code | 当前含义与客户端处理 |
+|---|---|
+| invalid_request | 缺少字段、类型错误、UUID无效或全零，修正请求 |
+| session_device_mismatch / device_do_not_match_session | 设备/账号与Session不符，核对当前登录身份 |
+| 通用认证错误 | 沿用原WebSocket Token处理；只有明确在认证阶段拒绝的请求才可在刷新后重新提交 |
+| call_answer_unavailable | 通话不存在、用户/设备不符、超时或已经不在Ringing；统一失败，不能据此断言一定被其他设备接听 |
+| call_answer_failed | 回调缺失或处理异常；可能已改变状态但通知失败，不能直接认定未接听 |
+| server_busy | 接听任务入队失败，响应可能不含request_id/call_id |
+
+当前**不支持接听幂等重试**：同一胜出设备重复提交，也因状态已为Connecting返回call_answer_unavailable。客户端应禁止重复点击、协调CallKit/UI两个入口只发送一次；成功状态不要被重复请求的失败覆盖。超时或断线丢失响应时结果不确定，没有状态查询入口，不要无限重试或自动创建新通话。尚无足够信息判断answeredElsewhere的失败，可做通用本地测试清理；只有明确收到其他设备接听通知才按该语义结束。
+
+#### A原主叫设备收到call.answered
+
+```json
+{
+  "type": "call.answered",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "receiver_device_id": "44444444-4444-4444-8444-444444444444"
+  }
+}
+```
+
+A核对call_id为当前呼叫，停止回铃，保存胜出receiver_device_id，显示“正在连接”。后续协议将使用该设备作为SDP/ICE交换目标；当前转发接口尚未实现，不要发送自定义offer/answer/ice消息期待服务器支持。此通知仅投递到发起通话的A设备，不广播A的全部设备。
+
+#### B其他在线设备收到call.callpicked
+
+注意type的实际拼写是**call.callpicked**：
+
+```json
+{
+  "type": "call.callpicked",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "receiver_device_id": "44444444-4444-4444-8444-444444444444"
+  }
+}
+```
+
+其他B设备按call_id关闭自己的来电UI；CallKit使用answeredElsewhere语义结束该来电。receiver_device_id指胜出设备，不是当前接收通知的设备。该通知只通过WebSocket投递，没有VoIP取消补发或离线保存；设备若仍离线/重连后漏收，当前只能依赖本地清理，尚无服务器状态补取。
+
+#### 时序、测试与边界
+
+```text
+B1点击接听 → call.answerCall
+服务器对该通话原子判定：Ringing → Connecting，记录B1
+    → A收到call.answered
+    → B2、B3等其他在线设备收到call.callpicked
+    → B1收到call.answerCall.result，success=true
+```
+
+服务器先安排通知，再生成B1成功响应；不同Worker和网络之间没有全局到达顺序保证。各端按call_id处理，并允许结果/通知先后交错或重复；不要等待其他设备确认关闭后才显示连接中。通知投递成功不是对方已收到，通知失败也不会撤销已抢接状态。
+
+建议使用A和B1/B2三台设备测试：正常接听、B1/B2同时抢接（一个成功）、超过30秒接听（失败）、非被叫设备请求（拒绝）、重复点击（不得新建通话）。确认A拿到胜出设备，另一台在线B设备关闭弹窗。A、B必须路由到同一进程拥有的通话状态；当前不是跨进程原子抢接。
+
+接听成功后没有“媒体就绪”上报、通话计时、挂断广播或数据库接通更新。先验收上述连接中流程，再继续接入信令交换；当前不要宣称音视频通话已经完成。
