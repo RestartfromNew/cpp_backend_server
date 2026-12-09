@@ -53,6 +53,33 @@ struct ParsedCallEnd {
     boost::uuids::uuid sender_device_id{};
 };
 
+// Noise消息由客户端密码库生成；服务端仅解析身份、通话编号和握手字节。
+struct ParsedCallHandshake {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid sender_id{};
+    boost::uuids::uuid sender_device_id{};
+    std::vector<std::uint8_t> packet;
+};
+
+// offer/answer是SDP协商，ice是候选地址；packet是客户端加密后的信令。
+struct ParsedCallSignal {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid sender_id{};
+    boost::uuids::uuid sender_device_id{};
+    std::string signal_type;
+    std::vector<std::uint8_t> packet;
+};
+
+// 只有客户端本机WebRTC连接成功后才发送，ok必须为true。
+struct ParsedCallConnected {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid sender_id{};
+    boost::uuids::uuid sender_device_id{};
+};
+
 /** @brief 业务 JSON 路由/格式及 Session 绑定检查，构造 Task 和 Reply；没有 Session map 所有权，保持 switch 路由结构。 */
 class WebSocketDispatcher {
     public:
@@ -68,10 +95,22 @@ class WebSocketDispatcher {
     const boost::uuids::uuid&   // receiver_device_id
 
 )>;
+    using HandshakeCall = std::function<bool(const boost::uuids::uuid&,
+        const boost::uuids::uuid&, const boost::uuids::uuid&, const std::string&)>;
+    using SignalCall = std::function<bool(const boost::uuids::uuid&,
+        const boost::uuids::uuid&, const boost::uuids::uuid&, const std::string&, const std::string&)>;
+    using ConnectedCall = std::function<CallConnectedStatus(const boost::uuids::uuid&,
+        const boost::uuids::uuid&, const boost::uuids::uuid&)>;
     using EndCall = std::function<bool(const boost::uuids::uuid&,const boost::uuids::uuid&,const boost::uuids::uuid&)>;
     explicit WebSocketDispatcher(ServiceThreadPool &threadPool,AuthMiddleWare &AuthMiddleWare,SessionIdentityService &sessionIdentityService, AvatarUpload avatarUpload = {}, AlertPush alertPush = {});
-    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {});
+    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {}, HandshakeCall handshakeCall = {}, SignalCall signalCall = {}, ConnectedCall connectedCall = {});
 private:
+    std::optional<ParsedCallConnected> parseCallConnected(const nlohmann::json& payload,
+        const boost::uuids::uuid& sender_id, const Reply& reply) const;
+    std::optional<ParsedCallSignal> parseCallSignal(const nlohmann::json& payload,
+        const boost::uuids::uuid& sender_id, const Reply& reply) const;
+    std::optional<ParsedCallHandshake> parseCallHandshake(const nlohmann::json& payload,
+        const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallEnd> parseCallEnd(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallAnswer> parseCallAnswer(const nlohmann::json& payload,

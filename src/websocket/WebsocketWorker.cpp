@@ -573,9 +573,25 @@ void WebsocketWorker::handleReadable(int fd) {
                   const boost::uuids::uuid& sender_id,
                   const boost::uuids::uuid& sender_device_id) {
                return pool_.EndCall(call_id, sender_id, sender_device_id);
-           }
-
-
+           },
+            [this](const boost::uuids::uuid& call_id,
+                   const boost::uuids::uuid& user_id,
+                   const boost::uuids::uuid& device_id,
+                   const std::string& packet_base64) {
+                return pool_.HandShakeCall(call_id, user_id, device_id, packet_base64);
+            },
+            [this](const boost::uuids::uuid& call_id,
+                   const boost::uuids::uuid& user_id,
+                   const boost::uuids::uuid& device_id,
+                   const std::string& signal_type,
+                   const std::string& packet_base64) {
+                return pool_.SignalCall(call_id, user_id, device_id, signal_type, packet_base64);
+            },
+            [this](const boost::uuids::uuid& call_id,
+                   const boost::uuids::uuid& user_id,
+                   const boost::uuids::uuid& device_id) {
+                return pool_.ConnectedCall(call_id, user_id, device_id);
+            }
         );
     }
 

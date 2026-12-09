@@ -59,8 +59,14 @@ class WebSocketPool {
     bool closeSession(const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
     void createNewCall(const CallRecord & call_record, std::vector<CallReceiverDevice> receiver_devices);
     bool answerNewCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &receiver_id,const boost::uuids::uuid &receiver_device_id);
-
     bool EndCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &sender_id,const boost::uuids::uuid &sender_device_id);
+    bool HandShakeCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid & user_id, const boost::uuids::uuid & device_id,const std::string &packet_base64);
+    bool SignalCall(const boost::uuids::uuid& call_id, const boost::uuids::uuid& user_id,
+        const boost::uuids::uuid& device_id, const std::string& signal_type, const std::string& packet_base64);
+
+    CallConnectedStatus ConnectedCall(const boost::uuids::uuid& call_id,
+        const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id);
+
 private:
     //device_id 和worker的归谁关系
     std::unordered_map<boost::uuids::uuid,OnlineConnection> online_connections_;

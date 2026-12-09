@@ -1,6 +1,6 @@
 # 服务器后端接口文档
 
-更新时间：2026-12-08（结束通话、拒接/取消通知、状态解析及异步落库）。
+更新时间：2026-12-08（iOS Noise/WebRTC完整接入、权限、媒体采集与自动状态指南）。
 
 English version: [Backend API Documentation](backend-api.en.md)。
 
@@ -2492,7 +2492,7 @@ curl -i --max-time 10 \
 
 当前实现：A通过已有WebSocket发起请求 → 创建app.call_records → 查询B的有效设备和有效VoIP绑定 → Pool保存内存通话 → 在线设备收到WebSocket来电，离线设备通过业务线程池发送APNs VoIP。
 
-本节是当前实现的协议，不代表完整通话已完成。接听接口call.answerCall已接入，见第29.9节；结束、拒接和取消统一使用call.endCall，见第29.10节。尚无响铃确认、状态查询、SDP/ICE转发、媒体连接就绪接口。不要自行发送call.accept、call.end、call.ringing_ack或call.connected并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
+本节是当前实现的协议，不代表完整通话已完成。接听接口call.answerCall已接入，见第29.9节；结束、拒接和取消统一使用call.endCall，见第29.10节。Noise握手和SDP/ICE转发见第29.11节；双方媒体就绪声明使用call.connected（第29.12节）；尚无响铃确认或通用状态查询。不要自行发送call.accept、call.end或call.ringing_ack并期待服务器处理，也不要把来电弹窗展示成功当作音视频可用。
 
 第27.11节原有“只测试普通通知”描述限于普通alert测试；现在新增本节VoIP来电通知测试，普通消息协议不变。
 
@@ -2656,7 +2656,7 @@ sudo journalctl -u cpp-backend-test.service -f -o cat
 
 - Pool仅在创建时判断在线。看似在线却收不到、在线判断后断线，目前不会转VoIP；没有送达ACK和延迟补发。
 - 服务端设置30秒响铃截止时间，目前在VoIP执行前及接听抢接时检查；没有定时结束或超时广播；仅显式结束且落库成功后清理CallMap。不能认为30秒后服务器会通知结束。
-- 已实现单进程内B多设备抢接及其他在线设备的call.callpicked通知；主叫取消和被叫拒接已通过call.endCall接入；仍无断线恢复、通话忙线、持久化推送重试或SDP/ICE转发。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
+- 已实现单进程内B多设备抢接及其他在线设备的call.callpicked通知；主叫取消和被叫拒接已通过call.endCall接入；握手和SDP/ICE已接入透传；仍无断线恢复、通话忙线和持久化推送重试。CallKit测试界面需本地清理；不要发送额外VoIP推送模拟取消。
 - 当前没有通话业务级好友/忙线检查；调用者身份和设备有效性检查不能代替这些规则。
 - VoIP任务发送前检查通话快照，不保证检查到APNs发送之间的状态变化完全无竞争；绑定也可能在查库后发生切号或撤销，本轮不具备严格发送栅栏。
 - 每次发起请求会创建新记录；显式call.endCall后异步更新数据库，确认成功才清理对应CallMap。未主动结束、落库失败或进程提前退出仍会留下记录；服务重启只清空内存，不自动修复数据库。
@@ -2757,7 +2757,7 @@ B成功后停止本机响铃，切到“正在连接”，保留该call_id和本
 }
 ```
 
-A核对call_id为当前呼叫，停止回铃，保存胜出receiver_device_id，显示“正在连接”。后续协议将使用该设备作为SDP/ICE交换目标；当前转发接口尚未实现，不要发送自定义offer/answer/ice消息期待服务器支持。此通知仅投递到发起通话的A设备，不广播A的全部设备。
+A核对call_id为当前呼叫，停止回铃，保存胜出receiver_device_id，显示“正在连接”。使用第29.11节的call.handshake和call.signal向该设备交换握手与加密SDP/ICE，不另造消息类型。此通知仅投递到发起通话的A设备，不广播A的全部设备。
 
 #### B其他在线设备收到call.callpicked
 
@@ -2789,7 +2789,7 @@ B1点击接听 → call.answerCall
 
 建议使用A和B1/B2三台设备测试：正常接听、B1/B2同时抢接（一个成功）、超过30秒接听（失败）、非被叫设备请求（拒绝）、重复点击（不得新建通话）。确认A拿到胜出设备，另一台在线B设备关闭弹窗。A、B必须路由到同一进程拥有的通话状态；当前不是跨进程原子抢接。
 
-接听成功后仍无“媒体就绪”上报和信令转发，不能表示音视频已接通；结束接口及其通知、时长字段和异步落库见第29.10节。
+接听成功后仍为Connecting；信令见第29.11节，双方就绪上报和Calling转换见第29.12节；结束接口及其通知、时长字段和异步落库见第29.10节。
 
 
 ### 29.10 结束、拒接和取消：call.endCall（2026-12-08）
@@ -2900,7 +2900,7 @@ A取消未接听呼叫、B拒接来电、A或胜出B设备结束Connecting/Calli
 }
 ```
 
-duration为非负整数，单位秒，取整后的服务端时长；未设置connected_at时为0。当前尚无媒体就绪入口给connected_at赋值，通常会是0，不能从接听成功就推断产生了通话时长。Ringing阶段的五种通知不含duration，不要把缺字段视为协议错误。
+duration为非负整数，单位秒，取整后的服务端时长；未设置connected_at时为0。只有双方通过call.connected报告就绪后才设置connected_at；此前结束为0，不能从接听成功就推断产生了通话时长。Ringing阶段的五种通知不含duration，不要把缺字段视为协议错误。
 
 此阶段没有额外call.callrefuseAccepted，发起者也收到call.ended和自己的call.endCall.result。双方停止本地采集/播放、关闭媒体连接（若客户端已创建）、停止计时、清理UI并结束CallKit。该通知不包含挂断人或reason，不能区分哪一方主动挂断；也不发给B其他未胜出设备。
 
@@ -2950,3 +2950,333 @@ EndCall在记录锁内计算结束结果，锁外投递业务池 → CallService
 7. 模拟数据库或队列失败：客户端仍结束，服务端日志报错并保留终态记录；不期待自动重试或新的客户端通知。
 
 本轮复核通过解析、结束通知、Service/Repository参数与任务清理的隔离检查；完整Linux构建、真实SQL执行和真机结束场景仍需验收。
+
+
+### 29.11 Noise握手与统一SDP/ICE转发（2026-12-08）
+
+现已接入call.handshake和call.signal，接法均为Dispatcher认证解析 → Worker提供的回调 → Pool核对参与设备 → 锁外WebSocket转发。不查库、不保存握手/SDP/ICE、不转发authorization；成功仅表示通过检查并尝试投递，不代表对端收到、解密成功或媒体接通。没有离线补取、自动重发或幂等去重。
+
+握手入口call.handshake要求request_id、call_id、device_id、authorization和packet_base64，不要求step/flag；仅允许Connecting。客户端用Noise库执行握手、核对设备身份和上下文；服务器不验证Noise消息语义，不标记握手完成。
+
+SDP offer/answer及ICE共用以下请求，直接发送JSON本身：
+
+```json
+{
+  "type": "call.signal",
+  "authorization": "Bearer <ACCESS_TOKEN>",
+  "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "signal_type": "offer",
+  "packet_base64": "AQID"
+}
+```
+
+signal_type只能为offer、answer、ice，大小写固定。request_id/call_id/device_id必须是有效非零UUID，device_id匹配Session；发送用户从认证取得。packet_base64使用标准带padding的Base64规则（长度须为4的倍数；恰好整组时无需=），解码后非空且最多64KiB。AQID仅表示格式示例的三个字节，不是真实密文；实际上传Noise握手完成后加密的信令封包，Base64本身不提供加密。
+
+Pool仅允许原主叫设备与胜出被叫设备互发：A→B1、B1→A。call.signal允许Connecting和Calling（为后续候选/重新协商预留），但不改变服务器状态；接听、握手成功、SDP交换均不自动设置connected_at。offer/answer是SDP协商，不是身份公钥交换。
+
+发送者收到：
+
+```json
+{
+  "type": "call.signal.result",
+  "success": true,
+  "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+对方收到：
+
+```json
+{
+  "type": "call.signal",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "sender_device_id": "22222222-2222-4222-8222-222222222222",
+    "signal_type": "offer",
+    "packet_base64": "AQID"
+  }
+}
+```
+
+转发通知没有request_id/signal_id，不是逐条对端收讫回执。客户端核对call_id和sender_device_id为预期对端，先由密码层验证/解密，再按signal_type处理。建议将call_id、双方设备、方向和signal_type绑定到认证加密上下文，避免类型/通话替换；具体密文格式、nonce/计数器约定仍需两端统一，不由服务器生成。
+
+加密前的内容可按下表约定（这不是直接发送给服务器的明文）：
+
+| signal_type | 解密后的内容及处理 |
+|---|---|
+| offer | {type:offer,sdp:...}，调用WebRTC设置远端描述，再生成answer |
+| answer | {type:answer,sdp:...}，设置远端answer |
+| ice | candidate、sdpMid、sdpMLineIndex等候选字段，调用addIceCandidate；未设置远端描述时先排队 |
+
+服务器不验证密文内部字段；客户端应验证外层类型与解密内容一致。ICE收集结束标识及ICE重启代次需两端明确约定，不能把空packet_base64当结束标识。
+
+错误使用call.signal.result、success=false、error.code/message；解析/认证早期错误可能缺少关联字段或为type=error。invalid_request表示类型/UUID/Base64错误；call_signal_unavailable表示通话不存在、状态不允许、设备不属于双方或目标设备为空；call_signal_failed表示回调/转发异常；server_busy表示任务未入队。Session/Token错误沿用已有机制。握手对应call.handshake.result以及call_handshake_unavailable、call_handshake_failed。
+
+当前业务Task可能并行执行，**尚无同一通话信令的严格排序队列**。双方本地串行处理Noise/信令；握手按固定A发起、B响应流程推进，不能靠服务器成功回执当Noise成功。若密码层要求严格消息序号，客户端封包/重排必须正确处理网络转发乱序，或后续补服务端顺序队列后再作为完整可靠信令验收。不要因为SDP/ICE透传已接通就认为音视频握手、防重放、重连恢复都已经完成。
+
+本轮解析边界检查和Pool双向路由隔离检查通过，依赖中的UUID/Base64/网络发送为模拟；完整Linux构建及两台设备的加密/WebRTC联调仍待验收。
+
+
+### 29.12 双方连接就绪：call.connected（2026-12-08）
+
+客户端应在本机WebRTC PeerConnection进入connected、完成本次通话所需身份/密钥校验后上报；不是收到SDP、Noise握手完成或ICE刚开始检查就上报。本接口只接收认证参与设备的声明，服务器不能独立证明手机媒体真的正常。
+
+```json
+{
+  "type": "call.connected",
+  "authorization": "Bearer <ACCESS_TOKEN>",
+  "request_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "ok": true
+}
+```
+
+直接发送顶层JSON。UUID须有效且非零；device_id匹配当前Session；ok必须是布尔true，不接受false、1或字符串。用户身份从认证结果取得，不能上传用户ID或双方flag来替别人确认。仅A原主叫设备、B胜出接听设备可上报，Ringing/CallEnded/不存在的通话均拒绝。
+
+第一个就绪设备收到：
+
+```json
+{
+  "type": "call.connected.result",
+  "success": true,
+  "request_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "waiting_for_peer": true,
+  "state": "connecting"
+}
+```
+
+这表示本机就绪已记录、等待另一端；Pool分别设置caller_connected或receiver_connected。任何一端先到都可。不要把这次success=true当成整通通话已进入Calling。
+
+第二端上报后，服务器在同一条记录锁内确认两个flag均true，设置state=Calling、首次记录steady_clock的connected_at，然后锁外向A原主叫设备和B胜出设备各发送一次：
+
+```json
+{
+  "type": "call.established",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "state": "calling"
+  }
+}
+```
+
+第二端的请求结果为：
+
+```json
+{
+  "type": "call.connected.result",
+  "success": true,
+  "request_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "waiting_for_peer": false,
+  "state": "calling"
+}
+```
+
+两端收到call.established，或自己收到state=calling的成功结果后，可将本地业务状态转为通话中。媒体无需等待服务器回执才传输；通知是业务状态/服务端计时的统一点。通知未携带绝对开始时间，客户端按接收时开始UI计时可能有小偏差；结束的duration以服务端值为准。
+
+规则和异常：
+
+- 单方重复上报返回等待；已Calling时同一合法端重复上报返回calling，不重新设置connected_at、不再次广播。Ended或Map已删除后返回失败，不能复活通话。
+- 回复type=call.connected.result，失败含success=false和error.code/message。invalid_request表示格式/ok错误，call_connected_unavailable表示通话/状态/身份不适用，call_connected_failed表示处理异常，server_busy表示任务未入队；Token/Session失败沿用已有处理，关联字段可能缺失。
+- 前一端的等待响应可能晚于双方就绪通知到达；本地Calling不能被迟到state=connecting降级。若call.ended先到，迟到call.established或成功回执也不能复活本地终态。
+- 通知投递异常记录call_established_notify_failed，不回滚Calling；没有离线重放或自动重广播。合法端可在超时后有限重报自身就绪获取当前结果，但这不是通话状态查询，结束后仍会失败。
+- 没有双方就绪等待超时、掉线自动降级或新的连接代次；断线重连不能重复开始计时，后续若需要重建一轮媒体连接应另设计代次协议。
+- connected_at从第二端首次就绪开始计时；EndCall沿用它计算duration，结束时异步保存connected_at、ended_at和时长。就绪阶段不立即查库或落库。
+
+本轮20项解析边界隔离检查，以及单方等待、B先到、双线程同时上报、重复不重计时、终态拒绝、通知失败不回滚检查通过；未完成完整Linux构建和真机连接就绪验收。
+
+
+### 29.13 iOS客户端完整实施指南：Noise、WebRTC、权限与自动状态管理
+
+本节是客户端开发要求，基于第29.3～29.12节已经存在的服务器接口。服务器已具备消息透传和业务状态转换，**没有替客户端安装Noise/WebRTC库、验证设备公钥、执行媒体协商或启动摄像头/麦克风**。下面定义的客户端封包规范也需要客户端实际实现，不能把文档存在视为代码已经完成。
+
+#### A. 客户端组件和依赖
+
+建议建立一个按call_id管理的CallCoordinator（Swift actor或专用串行队列），统一接收UI、CallKit、PushKit、WebSocket及WebRTC回调。组件职责：
+
+| 组件 | 必须实现的职责 |
+|---|---|
+| CallCoordinator | 状态转换、角色/账号/设备核对、去重、超时、串行自动推进、统一结束 |
+| NoiseSession | 握手读写、静态身份绑定验证、双向CipherState、计数器/密钥清理 |
+| WebRTCSession | PeerConnection、SDP、ICE、音视频轨道、远端渲染、连接回调 |
+| MediaPermissionManager | 麦克风/摄像头权限、前后台可用性、授权拒绝后的UI |
+| CallKitBridge | 报告来电、Answer/End action及音频激活/停用回调 |
+| SignalingTransport | 已有认证WebSocket及call.*消息解析，不持有媒体或私钥 |
+
+客户端必须引入原生WebRTC iOS SDK和支持Noise XX的成熟库。固定依赖版本/来源，用SPM、CocoaPods或审核后的XCFramework按实际包支持方式集成；本文不假设某个未经验证的Swift包存在。若需要C库桥接，封装在NoiseSession内。不能用自己写的X25519几次调用代替完整Noise状态机，也不能把libsodium的crypto_kx直接当Noise XX。
+
+Noise库验收：支持Noise_XX_25519_ChaChaPoly_SHA256、初始化prologue、读写三条握手消息、获取/验证对端静态公钥、区分握手完成与普通读写成功、获得两个方向的transport状态、验证失败终止、清除临时私钥。先用固定测试向量验证两端互通，再接服务器。WebRTC固定同一套编解码/Unified Plan配置，避免一端依赖更新导致行为不一致。
+
+#### B. 权限与音频会话：什么时候允许真正采集
+
+Info.plist加入本地化的NSMicrophoneUsageDescription、NSCameraUsageDescription。前台首次进入通话功能时进行权限说明并按需要申请；检查AVCaptureDevice.authorizationStatus(for: .audio/.video)，notDetermined时requestAccess，denied/restricted不反复弹请求，提供设置入口。**语音通话只申请麦克风，视频通话才申请摄像头；不能因收到VoIP或WebSocket来电就直接开启采集。** [Apple媒体授权](https://developer.apple.com/documentation/avfoundation/requesting-authorization-to-capture-and-save-media)
+
+| 时机 | 允许的动作 |
+|---|---|
+| A主动拨号前 | 在前台确认用户选择audio/video并申请对应权限；拒绝则不发起或由用户明确选择降级 |
+| B收到来电、尚未接听 | 及时报告CallKit、主动建连、准备状态；不自动启动摄像头或录音 |
+| B按下接听 | 验证已授予所需权限；没有权限且无法在当前系统状态完成授权时，按CallKit规则失败/结束并提示前台处理，不无限等待 |
+| B抢接成功 / A获知胜出设备 | 创建PeerConnection和轨道，启动Noise；实际音频采集/播放等待CallKit音频激活及应用门禁 |
+| 需要发送本地视频 | 用户同意视频、摄像头权限已获准、App/系统允许采集后，启动RTC摄像头采集器 |
+| Ended、拒接或取消 | 立刻停止采集、释放媒体和密钥，不等待服务器落库 |
+
+CallKit模式下将AVAudioSession配置为适合双向通话的playAndRecord及voiceChat/videoChat模式，路由/蓝牙选项按所选SDK与系统版本配置。协调RTCAudioSession（如使用useManualAudio），初始关闭实际音频单元；在provider(_:didActivate:)将激活事件交给WebRTC并在权限/通话状态满足后启用音频，在didDeactivate中停用。不要在每次WebSocket消息处理里反复setActive(true)，避免与CallKit争抢。所有UI和CallKit action需在要求的队列/生命周期内完成；失败分支也必须完成或fail该action。[Apple激活回调](https://developer.apple.com/documentation/callkit/cxproviderdelegate/provider(_:didactivate:))、[WebRTC RTCAudioSession接口](https://webrtc.googlesource.com/src/+/eddc465338ebef0993ffc71f607a1b6e6d6f070e/sdk/objc/components/audio/RTCAudioSession.h)
+
+将“创建音轨/视频轨道”和“实际采集设备启动”分开。Offer/Answer前准备好需要协商的轨道/transceiver，但权限、接听及音频会话未就绪时保持采集门禁关闭；不能等双方call.established后才添加初始轨道，否则会漏掉初始SDP协商。摄像头后台/锁屏访问取决于系统和设备能力，第一版前台开启摄像头、后台停止视频采集，音频按系统规则继续；后续有需求再检测多任务摄像头支持并适配，不能假设VoIP后台模式就能随时开启摄像头。[Apple后台摄像头限制](https://developer.apple.com/documentation/avfoundation/avcapturesession/interruptionreason/videodevicenotavailableinbackground)
+
+**当前协议缺口：call.incoming没有call_type。** 初始CallKit只显示通用来电；不要猜测它是视频。第一轮先验收audio；视频可以在身份认证且解密后的offer内容中携带media_kind，并由B明确同意后开启摄像头，设置hasVideo等UI信息。若要在响铃前区分视频，需后续给WebSocket和VoIP通知增加同一版本的字段，本节没有修改服务器通知。
+
+#### C. 自动管理接听后的状态，不让用户手动点“握手/交换ICE”
+
+本地可用以下细分状态，名字不要求与服务器枚举一致：
+
+```text
+Incoming/OutgoingRinging
+  → AnswerPending / WaitingForSelectedDevice
+  → NoiseHandshaking
+  → NegotiatingSDP
+  → ConnectingTransport
+  → LocalReadyWaitingPeer
+  → InCall
+  → Ending → Ended
+```
+
+创建/连接回调必须回到同一CallCoordinator串行执行。每次异步回调检查call_id及本地generation（实例代次），已Ended或已被新对象替换则丢弃业务动作并清理资源；Ended是不可逆终态。本地generation不是现有服务器字段，不要擅自添加必须由服务器解析的参数。
+
+| 输入事件 | 自动动作 |
+|---|---|
+| B收到call.incoming/PushKit | 复用或恢复认证WebSocket、按call_id去重、报告CallKit；预建轻量本地对象 |
+| B用户接听 | 发送一次call.answerCall；若socket未认证则暂存一个待发送动作 |
+| B收到answer结果success=true | 标记自己是胜出设备，建立Noise响应方和WebRTC对象；不能显示已通话 |
+| A收到call.answered | 固定胜出B设备，建立Noise发起方和WebRTC对象，自动发送Noise消息1 |
+| call.callpicked | 非胜出B设备终止来电和所有准备任务，CallKit answeredElsewhere；不参与Noise |
+| call.handshake | 核对call/device并交给NoiseSession，按其状态自动生成下一条握手消息 |
+| Noise完成并验证身份 | A生成offer；B等待解密offer，不能双方同时生成初始offer |
+| 本地ICE candidate回调 | 若Noise尚未完成先有界暂存；完成后加密，通过call.signal/ice发送 |
+| call.signal | 经排序与认证解密后交给WebRTC，不把*.result当远端数据 |
+| 本机PeerConnection connected | 条件满足后上报一次call.connected，ok=true |
+| 等待结果 | waiting_for_peer=true仅表示自己就绪，不重建PeerConnection、不重复Noise握手 |
+| call.established或成功state=calling | 进入InCall，开始业务UI计时；媒体不必等待这个通知才传输 |
+| 结束类通知/本地主动结束 | 统一进入Ending/Ended，完整清理，见第29.10节 |
+
+不同设备回执没有全局顺序保证：B的Noise消息可能先于B的answer结果到达，先暂存，不创建第二条通话；A的call.answered也可能先于A的requestCall结果，暂存到call_id与当前拨号绑定后再推进。不要依据未知call_id的推送直接启动摄像头。调用成功与通知都只触发同一次状态转换；迟到waiting响应不能把InCall降级，迟到answered/established不能复活Ended。
+
+#### D. Noise握手与身份绑定
+
+角色固定：A为initiator，胜出的B1为responder。每通call_id创建新的Noise实例和临时密钥，不复用聊天Double Ratchet状态，不领取聊天一次性预密钥来给每条通话信令加密。使用固定套件Noise_XX_25519_ChaChaPoly_SHA256，不接受对方任意降级算法。
+
+通过现有/user_devices获取身份公钥与protocol_suite，必要时/get_device_key_bundle获取带签名资料，并按现有客户端密码协议验证。当前示例suite是X25519/XEdDSA体系，不能把32字节长度相同当成Ed25519或Noise静态密钥可直接互用。Noise对端静态公钥必须与已信任的设备身份绑定：兼容时经明确审查复用对应静态身份；否则用现有受信任签名机制认证专用Noise公钥，并在握手payload中传递绑定证据。不要改聊天预密钥角色或发送私钥。未知/变化的身份按现有信任策略确认，不能静默接受服务器刚发来的公钥就宣称抗服务器替换攻击。
+
+绑定未设计/验证完成前，Noise只证明对方持有某把私钥，不证明对方就是预期用户。本节不宣称现有iOS已实现该绑定，也不新增服务器公钥登记接口。
+
+双方使用完全相同的prologue字节。建议本客户端版本固定为以下有序JSON数组的紧凑UTF-8编码，UUID小写、无空格、固定顺序；每项都从已确认的通话上下文取值：
+
+```json
+["call-signal-v1","66666666-6666-4666-8666-666666666666","77777777-7777-4777-8777-777777777777","22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333","44444444-4444-4444-8444-444444444444"]
+```
+
+数组依次为协议标签、call_id、A用户、A设备、B用户、B胜出设备。B设备不根据A的任意包改变身份；A的目标必须与call.answered一致。Noise握手包是库生成的原始二进制，直接Base64后走call.handshake，不添加step/flag、不自制公钥拼接格式：
+
+```text
+A WriteMessage → 消息1 → B ReadMessage
+B WriteMessage → 消息2 → A ReadMessage
+A WriteMessage → 消息3 → B ReadMessage
+两端完成握手与静态身份验证 → 使用Noise Split所得双向transport状态
+```
+
+A创建消息3后可进入本地transport状态，但B必须先处理并验证消息3；提前到达的call.signal先有界暂存。任何握手/身份/认证失败都停止媒体准备并通过call.endCall清理，不降级到明文、不回退到聊天棘轮。服务器handshake.result.success只表示尝试转发，不是Noise成功。[Noise规范](https://noiseprotocol.org/noise.html)
+
+#### E. 当前服务端会乱序：客户端信令封包v1
+
+**下面是本节要求两端一起实现的客户端profile，不是服务器新增字段。** 服务端将packet_base64当不透明字节；原有“直接Base64裸Noise transport密文”的客户端必须一起升级，不能两端混用。握手仍采用D中的裸Noise握手包。
+
+服务端业务Task可能乱序，Noise默认transport读写通常按隐含nonce顺序工作。因此call.signal的packet_base64解码后，约定为：
+
+```text
+8字节无符号大端序seq  ||  Noise加密后的transport消息
+```
+
+每个发送方向独立seq，从0开始严格递增，调用一次Noise transport写入产生一份密文；接收方按seq缓存，只把下一条连续密文交给Noise库读取。明文内部也包含相同seq和上下文，解密后逐项核对；seq是十进制字符串，避免跨语言数字精度差异。示例加密前offer：
+
+```json
+{
+  "v": 1,
+  "seq": "0",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "sender_device_id": "22222222-2222-4222-8222-222222222222",
+  "signal_type": "offer",
+  "body": {"type": "offer", "sdp": "v=0\r\n...", "media_kind": "audio"}
+}
+```
+
+answer的body为type=answer和sdp；ice的body包含candidate、sdpMid、sdpMLineIndex。外层call.signal的signal_type必须与认证解密后的值一致，call_id和发送设备也必须一致，失败则终止此轮信令。seq前缀本身不可信，只有解密成功并与明文seq一致后才算接受；不要因看见大seq就无限分配缓存或跳过库的nonce。
+
+已成功消费过的seq丢弃；等待缺号时设有界缓存（第一版可限制128包/总1MiB、缺号等待5秒，按实际网络调优），越界/超时终止本次通话，不把后续密文直接喂给预期nonce不同的Noise状态。不要盲目重试加密写入、重置nonce或复用同nonce加密不同数据；若以后重传，只能按明确定义重发原密文字节并做去重。当前没有对端消息ACK或自动补包协议。
+
+客户端v1将加密前单条JSON限制为32KiB，给加密标签及seq前缀留足空间；服务器解码后上限仍为64KiB，Noise库本身上限也需遵守。超限报错结束，不在未定义协议下自行分片。服务端request_id只关联发送结果，接收通知没有request_id/signal_id；接收排序依靠这个封包seq。此profile需通过两端对照测试后才可宣称可靠加密信令；更高层可靠重连/ICE代次不在本轮。
+
+#### F. WebRTC自动协商顺序
+
+PeerConnection必须配置可用的STUN/TURN。仅同Wi-Fi成功不能证明公网可用；第一版应具备带短期凭据的TURN配置并测试强制relay。当前服务器没有提供TURN凭据或ICE服务器配置接口，客户端从部署方提供的配置获取；不要把TURN长期管理密钥硬编码进App。
+
+1. Noise完成后，双方创建/复用每通电话唯一的PeerConnection，并提前注册ICE、连接状态、远端track回调。
+2. 在初始SDP生成前添加所需audio/video track或transceiver，采集仍受B中的门禁控制。A按照本地audio/video选择创建offer → setLocalDescription成功 → 加密offer → call.signal/offer。
+3. B解密并核对offer内容、媒体模式及SDP，setRemoteDescription成功后再createAnswer → setLocalDescription成功 → 加密answer → call.signal/answer。视频需要额外授权/确认时在正确前台环境处理，不能用服务器success代替同意。
+4. A解密answer → setRemoteDescription成功。每一步异步操作都检查错误和当前call generation；失败不继续进入下一步。
+5. 本地candidate逐条发送，不等待全部ICE收集完成。候选早于Noise完成时先缓存；远端candidate早于对应remote SDP安装完成时先缓存，之后按序调用addIceCandidate。
+6. candidate结束、空candidate及ICE重启的表示必须由两端统一（可在加密ice body里约定end_of_candidates:true）；不是向服务器发送空packet。初版只做一轮协商，ICE重启/重协商不能无版本地清空Noise计数器。
+7. PeerConnection connected且身份校验完成后上报call.connected。不要用signalingState=stable、收到answer、onTrack或ICE gathering complete替代整体连接成功。实际扬声器、麦克风、视频首帧还需分别验证。
+
+```mermaid
+sequenceDiagram
+    participant A as A主叫
+    participant S as WebSocket服务器
+    participant B as B胜出设备
+    B->>S: call.answerCall
+    S-->>A: call.answered
+    S-->>B: answerCall.result success
+    A->>S: Noise消息1
+    S->>B: call.handshake
+    B->>S: Noise消息2
+    S->>A: call.handshake
+    A->>S: Noise消息3
+    S->>B: call.handshake
+    A->>S: 加密offer
+    S->>B: call.signal offer
+    B->>S: 加密answer
+    S->>A: call.signal answer
+    Note over A,B: 双向逐条交换加密ICE，媒体走直连或TURN
+    A->>S: call.connected ok=true
+    S-->>A: waiting_for_peer=true
+    B->>S: call.connected ok=true
+    S-->>A: call.established
+    S-->>B: call.established
+```
+
+上述时间线是逻辑关系，不保证不同连接上的所有消息按图到达，仍须处理C/E中的缓冲和终态优先。WebRTC自带媒体DTLS-SRTP；Noise用于认证加密SDP/ICE和绑定其指纹，不能拿Noise信令密钥手写替代WebRTC媒体加密。[WebRTC协商与ICE指南](https://webrtc.org/getting-started/peer-connections)
+
+#### G. 自动失败处理和资源释放
+
+每通电话配置有限的建连、Noise握手、SDP/ICE及等待对端就绪超时；这些是客户端计时器，服务器目前不提供对应超时广播。媒体临时disconnected可给短暂恢复窗口，failed或本地超时进入统一结束，不靠无限重建socket/PeerConnection恢复。当前无连接代次/完整重协商恢复，第一版失败后结束，由用户另起通话。
+
+本地hangup/refuse/cancel：先停止本机采集及UI，按第29.10节发送一次call.endCall；远端结束通知只做本地清理，不能回发End形成循环。清理包括停摄像头采集器、禁用音频单元、移除renderer/track、close PeerConnection、销毁Noise实例和临时密钥、取消ICE重排/超时队列、清除待接听操作和一次性回调。调用CallKit对应结束路径，避免重复完成同一个action；被其他设备接听与被其他设备拒绝的语义不同。
+
+当前call.endCall不幂等，结束结果丢失不能无限重放；已Ended后任何成功结果、候选、Noise包、call.established均不能复活实例。异步数据库保存不阻塞资源释放，duration最终以服务端为准。
+
+#### H. 客户端验收顺序
+
+1. Noise库本地测试向量、双方静态身份验证、错误公钥/篡改包/跨call替换/重复seq拒绝。
+2. 真机权限允许/拒绝、首次授权、设置撤销、前后台切换；没有来电就启动采集属于失败。
+3. 同Wi-Fi先跑通纯audio，确认双向声音、静音、扬声器/蓝牙路由及CallKit音频激活。
+4. 一端蜂窝一端Wi-Fi、强制TURN relay，确认不依赖同网段。
+5. 前台双方明确同意后加入视频，确认首帧、切换摄像头、权限拒绝与后台停止视频。
+6. B1/B2抢接、PushKit唤醒建连、接听早于socket可用、握手包早于answer结果、ICE早于SDP。
+7. 人为乱序/重复/丢失信令，确认seq重排有界且缺号超时结束，不能解密失败后降级明文。
+8. 双方就绪顺序反转/重复、结束与established乱序、拒接/取消/挂断后完全释放采集和密钥。
+
+这些是客户端必须新增并联调的工作，服务端已有的隔离测试不替代Noise真实实现、系统权限、CallKit和WebRTC真机验收。本节只修改文档，没有安装客户端库或修改iOS项目。

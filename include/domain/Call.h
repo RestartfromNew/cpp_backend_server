@@ -30,6 +30,9 @@ struct CallEndRecord {
 enum class  CallState {
     Ringing,Connecting, CallEnded,Calling
 };
+// 就绪上报的业务结果；Waiting也表示本次已成功接收。
+enum class CallConnectedStatus { Unavailable, Waiting, Connected };
+
 struct CallRecord {
     boost::uuids::uuid caller_id;
     boost::uuids::uuid receiver_id;
@@ -38,6 +41,8 @@ struct CallRecord {
     boost::uuids::uuid caller_device_id;
     boost::uuids::uuid receiver_device_id;
     CallState call_state;
+    bool caller_connected = false;
+    bool receiver_connected = false;
     std::vector<CallReceiverDevice> receiver_devices; // 查询结果，随后交给Pool管理。
     std::chrono::steady_clock::time_point ring_deadline;
     // 尚未接通时为空；媒体连接成功后设置。

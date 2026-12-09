@@ -148,6 +148,9 @@ bool WebSocketPool::closeSession(const boost::uuids::uuid &user_id,const boost::
 void WebSocketPool::createNewCall(const CallRecord & call_record, std::vector<CallReceiverDevice> receiver_devices) {
     CallRecord record = call_record;
     record.call_state = CallState::Ringing;
+    record.caller_connected = false;
+    record.receiver_connected = false;
+    record.connected_at.reset();
     record.receiver_devices = std::move(receiver_devices);
     // 只发送来电所需信息，不把VoIP token等内部绑定信息交给客户端。
     const nlohmann::json incoming{
@@ -410,4 +413,132 @@ bool WebSocketPool::EndCall(const boost::uuids::uuid &call_id,const boost::uuids
         }
     }
     return true;
+}
+bool WebSocketPool::HandShakeCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id, const boost::uuids::uuid &device_id,const std::string &packet_base64) {
+    // Base64内容由Dispatcher严格解码检查；这里保留简单的空值/长度防护。
+    if (packet_base64.empty() || packet_base64.size() > 4 * ((64 * 1024 + 2) / 3) ||
+        packet_base64.size() % 4 != 0) return false;
+    std::shared_ptr<CallEntry> entry;
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it == CallMap.end()) return false;
+        entry = it->second;
+    }
+    boost::uuids::uuid target_device_id{};
+    {
+        std::lock_guard lock(entry->mutex);
+        const auto& call = entry->record;
+        if (call.call_state != CallState::Connecting) return false;
+        if (call.caller_id == user_id && call.caller_device_id == device_id) {
+            target_device_id = call.receiver_device_id;
+        } else if (call.receiver_id == user_id && call.receiver_device_id == device_id) {
+            target_device_id = call.caller_device_id; // 目标是A的设备，不是A的用户ID。
+        } else {
+            return false;
+        }
+    }
+    if (target_device_id.is_nil()) return false;
+    const nlohmann::json handshake{
+        {"type", "call.handshake"},
+        {"payload", {
+            {"call_id", boost::uuids::to_string(call_id)},
+            {"sender_device_id", boost::uuids::to_string(device_id)},
+            {"packet_base64", packet_base64}
+        }}
+    };
+    // 记录锁已释放；只转发握手数据，Noise认证和完成状态由客户端库判断。
+    push_To_Device(target_device_id, handshake);
+    return true; // 只表示通过校验并尝试投递，不保证对端收到或握手成功。
+}
+
+bool WebSocketPool::SignalCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id, const boost::uuids::uuid &device_id,const std::string &signal_type, const std::string &packet_base64) {
+    if (signal_type != "offer" && signal_type != "answer" && signal_type != "ice") return false;
+    // Base64内容由Dispatcher严格解码检查；这里保留简单的空值/长度防护。
+    if (packet_base64.empty() || packet_base64.size() > 4 * ((64 * 1024 + 2) / 3) ||
+        packet_base64.size() % 4 != 0) return false;
+    std::shared_ptr<CallEntry> entry;
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it == CallMap.end()) return false;
+        entry = it->second;
+    }
+    boost::uuids::uuid target_device_id{};
+    {
+        std::lock_guard lock(entry->mutex);
+        const auto& call = entry->record;
+        if (call.call_state != CallState::Connecting && call.call_state != CallState::Calling) return false;
+        if (call.caller_id == user_id && call.caller_device_id == device_id) {
+            target_device_id = call.receiver_device_id;
+        } else if (call.receiver_id == user_id && call.receiver_device_id == device_id) {
+            target_device_id = call.caller_device_id; // 目标是A的设备，不是A的用户ID。
+        } else {
+            return false;
+        }
+    }
+    if (target_device_id.is_nil()) return false;
+    const nlohmann::json signal{
+        {"type", "call.signal"},
+        {"payload", {
+            {"call_id", boost::uuids::to_string(call_id)},
+            {"sender_device_id", boost::uuids::to_string(device_id)},
+            {"signal_type", signal_type},
+            {"packet_base64", packet_base64}
+        }}
+    };
+    // 记录锁已释放；只转发加密信令，服务器不读取SDP/ICE，也不改变通话状态。
+    push_To_Device(target_device_id, signal);
+    return true; // 只表示通过校验并尝试投递，不保证对端收到或媒体连接成功。
+}
+
+CallConnectedStatus WebSocketPool::ConnectedCall(const boost::uuids::uuid& call_id,
+    const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
+    std::shared_ptr<CallEntry> entry;
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it == CallMap.end()) return CallConnectedStatus::Unavailable;
+        entry = it->second;
+    }
+    boost::uuids::uuid caller_device_id{};
+    boost::uuids::uuid receiver_device_id{};
+    {
+        std::lock_guard lock(entry->mutex);
+        auto& call = entry->record;
+        const bool is_caller = user_id == call.caller_id && device_id == call.caller_device_id;
+        const bool is_receiver = user_id == call.receiver_id && device_id == call.receiver_device_id;
+        if ((!is_caller && !is_receiver) || device_id.is_nil() ||
+            call.caller_device_id.is_nil() || call.receiver_device_id.is_nil())
+            return CallConnectedStatus::Unavailable;
+        if (call.call_state == CallState::Calling)
+            return CallConnectedStatus::Connected; // 重复上报不重新计时、不重复广播。
+        if (call.call_state != CallState::Connecting)
+            return CallConnectedStatus::Unavailable;
+
+        if (is_caller) call.caller_connected = true;
+        else call.receiver_connected = true;
+        if (!call.caller_connected || !call.receiver_connected)
+            return CallConnectedStatus::Waiting;
+
+        // 两个flag的检查与状态转换在同一把记录锁内，只执行一次。
+        call.connected_at = std::chrono::steady_clock::now();
+        call.call_state = CallState::Calling;
+        caller_device_id = call.caller_device_id;
+        receiver_device_id = call.receiver_device_id;
+    }
+    const nlohmann::json connected{
+        {"type", "call.established"},
+        {"payload", {{"call_id", boost::uuids::to_string(call_id)}, {"state", "calling"}}}
+    };
+    // 锁外分别投递，某台设备通知异常不能撤销已经确认的Calling状态。
+    for (const auto& target : {caller_device_id, receiver_device_id}) {
+        try {
+            push_To_Device(target, connected);
+        } catch (const std::exception&) {
+            backend::logging::Logger::write(backend::logging::Level::Error,
+                "WebSocketPool", "call_established_notify_failed");
+        }
+    }
+    return CallConnectedStatus::Connected;
 }

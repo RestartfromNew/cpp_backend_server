@@ -1,6 +1,6 @@
 # Backend API Documentation
 
-Last updated: 2026-12-08 (ending calls, refusal/cancellation events, parsing and asynchronous persistence).
+Last updated: 2026-12-08 (iOS Noise/WebRTC integration, permissions, capture and automatic call coordination).
 
 Chinese version: [服务器后端接口文档](backend-api.md).
 
@@ -2356,7 +2356,7 @@ No schema migration is needed. The application database role needs SELECT on exi
 
 A sends call.requestCall over the existing authenticated WebSocket. The server inserts app.call_records, queries B's active devices and active VoIP bindings, saves a process-local Pool record, then notifies online devices over WebSocket and queues APNs VoIP sends for offline devices through ServiceThreadPool.
 
-Initial invitations and call.answerCall are implemented; see section29.9. Refusal/cancellation/hangup now use call.endCall; see section29.10. There are no ringing ACK, status lookup, SDP/ICE or media-connected routes. Do not send proposed call.accept, call.end, call.ringing_ack or call.connected messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
+Initial invitations and call.answerCall are implemented; see section29.9. Refusal/cancellation/hangup now use call.endCall; see section29.10. Noise/SDP/ICE forwarding is in section29.11; readiness uses call.connected (section29.12); ringing ACK and general status lookup remain unavailable. Do not send proposed call.accept, call.end or call.ringing_ack messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
 
 ### 29.2 Prepare the receiver
 
@@ -2476,7 +2476,7 @@ push_enqueued means queued to a socket Worker. apns_accepted means Apple returne
 
 - Online is checked once; missing client ACK or a later disconnect does not trigger delayed VoIP fallback.
 - The30-second deadline is checked before VoIP sending and during answer arbitration; there is no timer-driven call termination or timeout broadcast; explicit ending cleans up CallMap only after confirmed persistence.
-- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation/refusal/hangup now use call.endCall. Busy policy, persistent push retry, media signaling and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
+- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation/refusal/hangup now use call.endCall. Noise/SDP/ICE forwarding is available; busy policy, persistent push retry and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
 - Current identity/device validation does not implement friendship/business call authorization checks.
 - A pre-send snapshot does not eliminate races with later cancellation, account switching or binding revocation; strict send fencing is not implemented.
 - Explicit ending asynchronously saves the result and removes its Map entry on success. Missing ends, write failures or crashes may leave records; restart clears memory but does not reconcile database history.
@@ -2485,7 +2485,7 @@ push_enqueued means queued to a socket Worker. apns_accepted means Apple returne
 
 ### 29.9 Answer request and post-answer client flow
 
-The implemented flow now covers answer arbitration, notifying A of the winning device and dismissing other online B devices. The resulting state is Connecting; SDP/ICE and media-connected signaling are not implemented.
+The implemented flow now covers answer arbitration, notifying A of the winning device and dismissing other online B devices. The resulting state is Connecting; see section29.11 for SDP/ICE forwarding. Readiness is reported through call.connected (section29.12).
 
 Required client sequence:
 
@@ -2565,7 +2565,7 @@ Answer retries are not idempotent: the winning device resubmitting also gets una
 }
 ```
 
-Only A's original calling device is targeted. Match call_id, stop ringback, store the winning receiver_device_id and show connecting. Future media signaling should target that device, but no offer/answer/ICE forwarding routes currently exist.
+Only A's original calling device is targeted. Match call_id, stop ringback, store the winning receiver_device_id and show connecting. Use call.handshake and call.signal from section29.11 to target that selected peer.
 
 #### Other online B devices receive call.callpicked
 
@@ -2589,7 +2589,7 @@ The server selects the winner, enqueues the caller/other-device events, then ret
 
 Use A+B1+B2 to test normal answer, simultaneous answers (one succeeds), expired answer, wrong participant/device and repeated answer actions. Verify A learns the winner and the other online B device dismisses its invitation. All actions must reach the process owning the call; this is not cross-process arbitration.
 
-No media-ready event or media signaling exists yet. Ending events, duration and asynchronous persistence are described in section29.10; answer success remains connecting, not media establishment.
+Readiness and Calling transition are documented in section29.12; opaque signaling is in section29.11. Ending events, duration and asynchronous persistence are described in section29.10; answer success remains connecting, not media establishment.
 
 
 ### 29.10 End, refuse or cancel a call: call.endCall (2026-12-08)
@@ -2694,7 +2694,7 @@ Both the original calling device and winning B device receive:
 }
 ```
 
-duration is a nonnegative integer in whole seconds. It is0 if connected_at was never set. The current server has no media-ready route that sets connected_at, so current tests normally return0; answer acceptance is not the duration start. Ringing notifications do not contain duration.
+duration is a nonnegative integer in whole seconds. It is0 if connected_at was never set. connected_at is set only after both peers report call.connected; before that duration is0 and answer acceptance is not the duration start. Ringing notifications do not contain duration.
 
 There is no additional call.callrefuseAccepted in this phase. The sender receives call.ended and its call.endCall.result. Both ends stop media capture/playback, close any created media connection, stop timing and clean up UI/CallKit. No actor/reason is included and nonwinning B devices are not targeted.
 
@@ -2737,3 +2737,262 @@ No client persistence acknowledgment exists. Monitor call_end_save_failed, call_
 7. Simulated DB/queue failures retain terminal entries and log errors without changing local cleanup; no automatic retry is promised.
 
 Isolated parsing, notification/persistence and Service/Repository parameter checks passed. Full Linux compilation, live SQL and device acceptance for ending remain deployment checks.
+
+
+### 29.11 Noise handshake and unified SDP/ICE forwarding (2026-12-08)
+
+call.handshake and call.signal use the same chain: Dispatcher authentication/parse → Worker callback → Pool participant validation → unlocked WebSocket delivery. No database lookup/storage or authorization forwarding is involved. Success is an attempted enqueue, not peer receipt, decryption or media readiness. There is no offline replay, automatic retry or deduplication.
+
+call.handshake accepts authorization, request_id, call_id, device_id and packet_base64, without step/flags, in Connecting only. Clients perform Noise and verify identity/context; the server neither validates cryptographic handshake semantics nor tracks its completion.
+
+Send this object directly for SDP/ICE:
+
+```json
+{
+  "type": "call.signal",
+  "authorization": "Bearer <ACCESS_TOKEN>",
+  "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "signal_type": "offer",
+  "packet_base64": "AQID"
+}
+```
+
+signal_type must be offer, answer or ice. UUIDs are valid/nonzero and device_id matches the authenticated Session. Base64 is standard padded syntax, with total length divisible by4 (no padding needed for complete groups); decoded data is nonempty and at most64KiB. AQID is only a three-byte syntax example, not valid encrypted signaling. Send actual encrypted packets after authenticated Noise completion; Base64 is not encryption.
+
+Only the original caller and selected called device may send. Pool derives the opposite device from the call, allowing Connecting/Calling for signaling without changing state or connected_at. offer/answer describe SDP, not identity-key exchange.
+
+Sender result:
+
+```json
+{
+  "type": "call.signal.result",
+  "success": true,
+  "request_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+  "call_id": "66666666-6666-4666-8666-666666666666"
+}
+```
+
+Peer event:
+
+```json
+{
+  "type": "call.signal",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "sender_device_id": "22222222-2222-4222-8222-222222222222",
+    "signal_type": "offer",
+    "packet_base64": "AQID"
+  }
+}
+```
+
+Events do not carry request_id/signal_id and are not peer delivery receipts. Match call/device, authenticate/decrypt, then setRemoteDescription for offer/answer or addIceCandidate for ice. Queue ICE until the remote description is installed. Define end-of-candidates and ICE restart generation inside the client protocol; an empty packet is invalid.
+
+Bind call ID, devices, direction and signal type to the cryptographic context; verify outer type matches decrypted content. Cipher framing, nonces/counters and replay handling still require a shared client specification. The server treats payloads as opaque.
+
+Failure codes: invalid_request (type/UUID/Base64), call_signal_unavailable (missing/wrong state/unauthorized participant/no target), call_signal_failed (callback/forward exception), server_busy (queue rejection), plus existing auth/Session errors. Early errors may omit correlation fields. Handshake uses call.handshake.result and call_handshake_unavailable/call_handshake_failed.
+
+Tasks can execute concurrently: **strict per-call forwarding order is not implemented**. Serialize local processing and respect Noise message progression. If the cryptographic transport requires ordered sequence numbers, implement correct packet reordering/framing or add an ordered server queue before claiming reliable end-to-end signaling. A successful forward is not completed Noise or media establishment.
+
+Parser boundary tests and bidirectional Pool routing checks passed with simulated dependencies; full Linux compilation and two-device encrypted WebRTC integration remain pending.
+
+
+### 29.12 Both peers connected: call.connected (2026-12-08)
+
+Report after local WebRTC PeerConnection reaches connected and required identity/key checks have completed, not merely after SDP receipt, Noise completion or the start of ICE checking. The server accepts authenticated device declarations; it cannot independently prove actual media health.
+
+```json
+{
+  "type": "call.connected",
+  "authorization": "Bearer <ACCESS_TOKEN>",
+  "request_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "device_id": "22222222-2222-4222-8222-222222222222",
+  "ok": true
+}
+```
+
+Use valid nonzero UUIDs and the current Session device. ok is boolean true, never false/1/string. Actor identity comes from authentication. Only original A and winning B devices may report; missing/Ringing/Ended calls are rejected.
+
+The first reporter receives:
+
+```json
+{
+  "type": "call.connected.result",
+  "success": true,
+  "request_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "waiting_for_peer": true,
+  "state": "connecting"
+}
+```
+
+Either A or B may arrive first. The server sets the corresponding caller_connected/receiver_connected flag; success here only acknowledges that endpoint's readiness.
+
+On the second report, one per-call critical section checks both flags, enters Calling and records connected_at once. Both selected devices receive:
+
+```json
+{
+  "type": "call.established",
+  "payload": {
+    "call_id": "66666666-6666-4666-8666-666666666666",
+    "state": "calling"
+  }
+}
+```
+
+The second reporter receives:
+
+```json
+{
+  "type": "call.connected.result",
+  "success": true,
+  "request_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "waiting_for_peer": false,
+  "state": "calling"
+}
+```
+
+Enter the local in-call business state on call.established or a successful state=calling result. Media need not wait for this acknowledgment. No absolute start timestamp is exposed; local UI timing from receipt can differ slightly, and final server duration is authoritative.
+
+Repeated reports while waiting remain waiting. While Calling they return calling without resetting time or rebroadcasting; after ending/removal they fail. This endpoint does not change ended calls back to active.
+
+Errors use call.connected.result with success=false and error.code/message: invalid_request, call_connected_unavailable, call_connected_failed or server_busy, plus existing authentication/Session errors; early failures may omit correlation fields.
+
+Notifications/results can arrive out of order: late connecting responses cannot downgrade Calling, and late established/results cannot revive Ended UI. Failed notification enqueue logs call_established_notify_failed without rolling back state. There is no offline replay or automatic rebroadcast; an eligible endpoint can make bounded readiness re-reports to recover its result while active, not use this as a general status lookup.
+
+There is no peer-readiness wait timeout, disconnect demotion or connection-generation protocol. Reconnection reports do not restart timing. EndCall uses the first both-ready connected_at to calculate duration and persists it with end data asynchronously; readiness itself performs no database write.
+
+Twenty isolated parser cases and Pool wait/reverse-order/concurrency/idempotency/terminal-state/notify-failure checks passed. Full Linux build and device acceptance remain pending.
+
+
+### 29.13 iOS implementation guide: Noise, WebRTC, permissions and automatic flow
+
+This section specifies client work on top of existing sections29.3–29.12. The server does not install libraries, verify client static-key identity, run media negotiation or start capture. The client profile below still needs implementation at both ends; documentation is not proof of a working iOS implementation.
+
+#### Components and dependencies
+
+Use one CallCoordinator actor/serial queue per call context to unify UI, PushKit, CallKit, socket and WebRTC events. Separate NoiseSession, WebRTCSession, MediaPermissionManager, CallKitBridge and SignalingTransport. Never mutate call state concurrently from arbitrary SDK callbacks.
+
+Integrate a maintained native iOS WebRTC SDK and a Noise XX implementation, pinning reviewed sources/versions via their supported SPM/Pods/XCFramework/C-bridge packaging. No specific unverified Swift package is assumed. Require Noise_XX_25519_ChaChaPoly_SHA256, prologue support, static-peer key access/validation, three-message read/write, explicit handshake completion, directional transport states and secret cleanup. Run test vectors and cross-client interoperability before network integration. Raw crypto_kx or ad hoc ECDH calls are not a Noise implementation.
+
+#### Permissions and media start gates
+
+Add localized NSMicrophoneUsageDescription and NSCameraUsageDescription. Check AVCaptureDevice authorization for audio/video before configuring capture and request only when appropriate in the foreground. Denied/restricted permissions require a settings explanation, not repeated prompts. Audio calls request the microphone; camera access is for explicitly accepted video. [Apple media authorization](https://developer.apple.com/documentation/avfoundation/requesting-authorization-to-capture-and-save-media)
+
+| Stage | Behavior |
+|---|---|
+| Caller before dialing | Confirm audio/video choice and required foreground permissions |
+| Incoming push/socket invitation | Report CallKit promptly and reconnect signaling; do not start recording/camera |
+| Answer action | Check permissions, send one authenticated answer; unavailable authorization must fail/finish correctly instead of hanging the action |
+| Selected answer / peer selection | Prepare PeerConnection/tracks and Noise; actual capture remains gated |
+| CallKit audio activation | Forward activation to RTCAudioSession and enable audio only with permission and a live accepted call |
+| Explicit video consent + camera permission + allowed app state | Start the RTC camera capturer |
+| End/refuse/cancel | Stop capture and release resources without waiting for persistence |
+
+Configure AVAudioSession for playAndRecord and voiceChat/videoChat as appropriate to the SDK/system. Coordinate RTCAudioSession manual-audio controls where supported. Forward provider(_:didActivate:) and didDeactivate, enabling/disabling audio units accordingly rather than repeatedly forcing setActive from signaling callbacks. Complete/fail every CallKit action within its supported lifecycle. [Apple activation callback](https://developer.apple.com/documentation/callkit/cxproviderdelegate/provider(_:didactivate:)), [WebRTC audio session interface](https://webrtc.googlesource.com/src/+/eddc465338ebef0993ffc71f607a1b6e6d6f070e/sdk/objc/components/audio/RTCAudioSession.h)
+
+Create initial tracks/transceivers before generating SDP, independently of actual capture start. Do not wait for call.established before adding the initial tracks. For v1, start camera in foreground with consent and stop video capture on backgrounding; keep audio only when permitted. Background camera is system/capability-dependent, not guaranteed by VoIP background mode. [Apple camera interruption](https://developer.apple.com/documentation/avfoundation/avcapturesession/interruptionreason/videodevicenotavailableinbackground)
+
+Current call.incoming has no call_type. Present a generic invitation; validate audio first. Video mode can be conveyed in the authenticated encrypted offer as media_kind and require B's explicit consent. Do not silently start the camera. Showing video before answering needs a future versioned field in both socket and VoIP invitations; this section does not add it.
+
+#### Automatic coordinator transitions
+
+Suggested local states: ringing → answer-pending/peer-selection → NoiseHandshaking → NegotiatingSDP → ConnectingTransport → LocalReadyWaitingPeer → InCall → Ending → Ended. These are local names, not new server enums.
+
+| Event | Automatic action |
+|---|---|
+| Incoming invitation | Deduplicate call_id, report CallKit and proactively restore authenticated socket |
+| User answers | Send one call.answerCall; queue a single intent if socket authentication is pending |
+| B answer success | Mark local device selected; initialize Noise responder and WebRTC |
+| A receives call.answered | Fix winning device; initialize Noise initiator and send message1 |
+| call.callpicked | End the nonwinner and cancel all preparation |
+| call.handshake | Verify call/device and drive the Noise state machine |
+| Authenticated Noise complete | A produces initial offer; B waits for it |
+| Local ICE | Queue before Noise readiness; encrypt/send afterward |
+| call.signal | Reorder, authenticate/decrypt, then dispatch to WebRTC |
+| PeerConnection connected | Report call.connected after identity/key checks |
+| waiting_for_peer | Keep the existing connection; do not restart Noise or WebRTC |
+| established/calling result | Enter InCall; media need not wait for server acknowledgment |
+| End event/local hangup | Unified terminal cleanup |
+
+Every asynchronous completion checks call_id and a local instance generation; Ended never revives. Buffer bounded early Noise before B's answer result, and early call.answered before A's creation result until associated with the pending call. Do not start capture for an unknown call ID. Deduplicate all result/event paths.
+
+#### Noise identity and handshake profile
+
+A is initiator, winning B is responder. Create a new Noise instance/ephemeral keys per call; do not consume chat OPKs or mutate the chat ratchet. Fix Noise_XX_25519_ChaChaPoly_SHA256 and reject silent downgrade.
+
+Fetch identity/protocol_suite using /user_devices and signed material from /get_device_key_bundle when required, verifying it under the existing client trust model. The current example uses X25519/XEdDSA: equal32-byte length does not establish compatibility with Ed25519 or a Noise static identity. Bind the Noise static key to a trusted device identity, either through explicitly reviewed compatible reuse or an authenticated dedicated-key binding carried in handshake payloads. Never repurpose chat prekeys or disclose private keys. Unknown/changed identity follows the existing trust policy. This document does not add a server key-registration API or claim the existing client already verifies such a binding.
+
+Define identical prologue bytes as a compact UTF-8 JSON array in fixed order, with lowercase UUIDs:
+
+```json
+["call-signal-v1","66666666-6666-4666-8666-666666666666","77777777-7777-4777-8777-777777777777","22222222-2222-4222-8222-222222222222","33333333-3333-4333-8333-333333333333","44444444-4444-4444-8444-444444444444"]
+```
+
+Order: version label, call ID, A user, A device, B user, selected B device. Take values from confirmed context, never an untrusted packet's replacement identity. Base64 raw library-produced handshake bytes through call.handshake, without step/flags:
+
+```text
+A WriteMessage1 → B ReadMessage1
+B WriteMessage2 → A ReadMessage2
+A WriteMessage3 → B ReadMessage3
+Authenticated completion → directional Noise transport states
+```
+
+B must verify message3 before transport processing; buffer early signals. Any identity/handshake/AEAD failure terminates this attempt without plaintext/chat-ratchet fallback. A server handshake acknowledgment is not cryptographic success. [Noise specification](https://noiseprotocol.org/noise.html)
+
+#### Client transport framing v1 for out-of-order server tasks
+
+This is a required shared client profile, not new server-parsed fields. Upgrade both ends together; do not mix raw transport-ciphertext clients with this profile. Handshake messages remain raw Noise handshake bytes.
+
+For call.signal, Base64 encodes:
+
+```text
+8-byte unsigned big-endian sequence || Noise transport ciphertext
+```
+
+Each direction starts at seq0 and increases once per encrypted transport message. Buffer by sequence and feed only the next contiguous ciphertext to the normal receiving Noise state. Authenticated plaintext repeats sequence/context, for example:
+
+```json
+{
+  "v": 1,
+  "seq": "0",
+  "call_id": "66666666-6666-4666-8666-666666666666",
+  "sender_device_id": "22222222-2222-4222-8222-222222222222",
+  "signal_type": "offer",
+  "body": {"type": "offer", "sdp": "v=0\r\n...", "media_kind": "audio"}
+}
+```
+
+seq is a decimal string internally for cross-language precision. Answer body contains type=answer/sdp; ice contains candidate/sdpMid/sdpMLineIndex. After decryption, verify seq, call/device and signal_type against the expected context and outer header. The clear sequence prefix is untrusted until authenticated comparison; never use it for unbounded allocation or arbitrary nonce skipping.
+
+Discard already consumed sequences. Bound reordering (initial policy may be128 packets/1MiB total and5-second missing-sequence timeout), then end on overflow/gaps instead of feeding the wrong nonce. Do not reset counters or re-encrypt different content with a reused nonce. Future retransmission must resend original ciphertext with deduplication; there is currently no peer ACK/recovery protocol.
+
+Limit client-v1 plaintext JSON to32KiB to allow encryption/framing overhead; the server decoded maximum remains64KiB and the Noise library's limit also applies. Fail oversize rather than inventing chunking. Received events have no request_id/signal_id; sequence comes from this framing. Cross-client framing tests are required before claiming reliable encrypted signaling.
+
+#### WebRTC negotiation and capture flow
+
+Configure functional STUN/TURN and verify relay-only operation. The server currently provides neither TURN credentials nor ICE-server discovery; use deployment-provided configuration with short-lived credentials, not an embedded long-term TURN management secret.
+
+1. Create one PeerConnection per call and register ICE, connection-state and remote-track callbacks before negotiation.
+2. Prepare required tracks/transceivers before SDP, keeping capture gates closed as needed. After authenticated Noise completion, only A creates the initial offer, sets it locally, encrypts it and sends call.signal/offer.
+3. B verifies/decrypts offer, installs remote description, then creates/sets local answer and encrypts/sends call.signal/answer. Respect media_kind/consent and permission constraints.
+4. A installs the authenticated remote answer. Check every asynchronous error and local generation before progressing.
+5. Send candidates as produced, not after all gathering finishes. Queue local candidates before Noise readiness and remote candidates before the corresponding remote description.
+6. Define end-of-candidates inside encrypted ice body (for example end_of_candidates:true); an empty packet is invalid. Initial v1 supports one negotiation; do not invent unversioned ICE restart behavior or reset Noise counters.
+7. Report call.connected only for overall PeerConnection connected plus authenticated identity/key state. signalingState stable, remote-track arrival, answer receipt or gathering completion alone is insufficient. Independently test actual audio playback/capture and video first frames.
+
+WebRTC uses its own DTLS-SRTP media protection; Noise authenticates/encrypts SDP/ICE and its fingerprints, not a replacement hand-written media cipher. [WebRTC negotiation and ICE](https://webrtc.org/getting-started/peer-connections)
+
+#### Failures, teardown and acceptance
+
+Use bounded local timeouts for socket restore, Noise, SDP/ICE and peer readiness. These are client timers, not server timeout broadcasts. Give transient disconnected a bounded recovery window; failed/timeouts terminate v1 rather than endlessly recreating sockets/PeerConnections. Full reconnect/generation/renegotiation recovery remains undefined.
+
+Local end stops capture immediately and submits one call.endCall. Remote terminal events clean up without echoing another end request. Stop camera capturer, disable audio units, remove renderers/tracks, close PeerConnection, destroy Noise/ephemeral keys, cancel ICE/reordering/timer queues and pending answer actions. Correctly finish CallKit actions once; distinguish answeredElsewhere from refused elsewhere. Do not wait for async database persistence.
+
+Acceptance order: Noise vectors and identity/tamper/replay tests; foreground permissions and denial/revocation; two-way audio on Wi-Fi; cellular↔Wi-Fi and forced TURN; explicitly accepted foreground video and background stop; multi-device answer and early-event buffering; reordered/duplicate/missing signal handling; duplicate readiness, end/established races and complete media/key teardown.
+
+This section changes documentation only. Libraries, the client profile, iOS permissions/audio routing and real-device end-to-end behavior must still be implemented and verified by the client team.
