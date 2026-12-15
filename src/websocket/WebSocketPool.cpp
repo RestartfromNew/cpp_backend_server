@@ -12,6 +12,7 @@ WebSocketPool::WebSocketPool(const WebSocketPoolConfig &config,WebSocketDispatch
 
 }
 WebSocketPool::~WebSocketPool() {
+    // close先停止并等待计时线程，再销毁Worker。
     close();
 }
 bool WebSocketPool::init() {
@@ -38,6 +39,16 @@ bool WebSocketPool::init() {
     {
         std::lock_guard lock(mutex_);
         if (initialized_ || !websocket_workers_.empty()) return false;
+        // 线程创建成功后才发布Pool的已启动状态；失败时局部workers自动释放。
+        try {
+            call_time_thread_ = std::jthread([this](std::stop_token token) {
+                runTimerThread(token);
+            });
+        } catch (const std::exception&) {
+            backend::logging::Logger::write(backend::logging::Level::Error,
+                "WebSocketPool", "call_timer_start_failed");
+            return false;
+        }
         websocket_workers_ = std::move(workers);
         next_worker_ = 0;
         stopping = false;
@@ -60,6 +71,7 @@ bool WebSocketPool::forward_connections(PendingWebsocket && request) {
 }
 void WebSocketPool::close() {
     backend::logging::Scope operationLog{"WebSocketPool", "close"};
+    stopTimerThread(); // 关闭Worker前停止定时检查和任务投递。
     std::vector<std::unique_ptr<WebsocketWorker>> workersToDestroy;
     {
         std::lock_guard lock(mutex_);
@@ -541,4 +553,127 @@ CallConnectedStatus WebSocketPool::ConnectedCall(const boost::uuids::uuid& call_
         }
     }
     return CallConnectedStatus::Connected;
+}
+
+void WebSocketPool::stopTimerThread() {
+    // 可重复调用；join期间不持有Pool锁，避免等待正在通知设备的线程时死锁。
+    if (!call_time_thread_.joinable()) return;
+    call_time_thread_.request_stop();
+    timer_cv_.notify_all();
+    call_time_thread_.join();
+}
+
+void WebSocketPool::runTimerThread(std::stop_token token) {
+    std::unique_lock lock(timer_mutex_);
+    while (!token.stop_requested()) {
+        //休眠1秒
+        timer_cv_.wait_for(lock, token, std::chrono::seconds{1}, [] { return false; });
+        if (token.stop_requested()) break;
+        lock.unlock();
+        try {
+            std::vector<std::shared_ptr<CallEntry>> entries;
+            {
+                //读锁，可共享，复制map
+                std::shared_lock map_lock(calls_mutex_);
+                for (const auto& [call_id, entry] : CallMap) {entries.push_back(entry);}
+            }
+            for (const auto& entry : entries) {
+                // 保存锁外发送通知、落库需要的数据。
+                if (token.stop_requested()) break;
+                boost::uuids::uuid caller_device_id{};
+                std::vector<boost::uuids::uuid> receiver_device_ids;
+                CallEndRecord end_record{};
+                {
+                    std::lock_guard call_lock(entry->mutex);
+                    //作用域锁，只锁这条记录
+                    auto& call = entry->record;
+
+                    if (call.call_state != CallState::Ringing ||std::chrono::steady_clock::now() < call.ring_deadline) continue;
+                    caller_device_id = call.caller_device_id;
+                    for (const auto& device : call.receiver_devices) {
+                        receiver_device_ids.push_back(device.device_id);
+                    }
+
+                    end_record.call_id = call.call_id;
+                    end_record.caller_id = call.caller_id;
+                    end_record.receiver_id = call.receiver_id;
+                    end_record.ended_at = std::chrono::system_clock::now();
+                    end_record.duration = std::chrono::seconds{0};
+                    end_record.end_reason = "timeout";
+                    // 没有接通，因此connected_at保持为空。
+                    call.callEnded_time = std::chrono::steady_clock::now();
+                    call.duration = std::chrono::seconds{0};
+                    call.call_state = CallState::CallEnded;
+                }
+                try {
+                    service_thread_pool_.receiveTask(
+                        [this, entry, end_record] {
+                            try {
+                                if (!service_thread_pool_.callService.finishCall(
+                                        end_record)) {
+                                    backend::logging::Logger::write(
+                                        backend::logging::Level::Error,
+                                        "WebSocketPool",
+                                        "call_timeout_save_not_confirmed"
+                                    );
+                                    return;
+                                }
+
+                                std::unique_lock map_lock(calls_mutex_);
+                                const auto it = CallMap.find(end_record.call_id);
+
+                                // 防止误删同编号下的其他对象。
+                                if (it != CallMap.end() && it->second == entry) {
+                                    CallMap.erase(it);
+                                }
+                            } catch (const std::exception&) {
+                                backend::logging::Logger::write(
+                                    backend::logging::Level::Error,
+                                    "WebSocketPool",
+                                    "call_timeout_save_failed"
+                                );
+                            }
+                        }
+                    );
+                } catch (const std::exception&) {
+                    backend::logging::Logger::write(
+                        backend::logging::Level::Error,
+                        "WebSocketPool",
+                        "call_timeout_enqueue_failed"
+                    );
+                }
+                try {
+                    const nlohmann::json response{
+                        {"type", "call.timeout"},
+                        {"payload", {
+                            {"call_id", boost::uuids::to_string(end_record.call_id)},
+                            {"state", "timeout"}
+                        }}
+                    };
+
+                    // 锁外通知双方；单台设备失败不影响其他设备。
+                    receiver_device_ids.push_back(caller_device_id);
+                    for (const auto& device_id : receiver_device_ids) {
+                        try {
+                            push_To_Device(device_id, response);
+                        } catch (const std::exception&) {
+                            backend::logging::Logger::write(
+                                backend::logging::Level::Error,
+                                "WebSocketPool", "call_timeout_notify_failed");
+                        }
+                    }
+                } catch (const std::exception&) {
+                    backend::logging::Logger::write(
+                        backend::logging::Level::Error,
+                        "WebSocketPool", "call_timeout_notify_failed");
+                }
+            }
+        } catch (const std::exception&) {
+            // 记录本轮异常，避免异常直接终止定时线程。
+            backend::logging::Logger::write(
+                backend::logging::Level::Error,
+                "WebSocketPool", "call_timer_check_failed");
+        }
+        lock.lock();
+    }
 }

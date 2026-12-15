@@ -89,6 +89,13 @@ private:
     // 查找用shared_lock；插入/删除用unique_lock。取得shared_ptr后先释放Map锁，再锁记录。
     std::shared_mutex calls_mutex_;
     std::unordered_map<boost::uuids::uuid, std::shared_ptr<CallEntry>> CallMap;
+    std::mutex timer_mutex_;
+    std::condition_variable_any timer_cv_;
+    // 成员按声明逆序析构，线程必须先于它使用的条件变量和互斥锁析构。
+    std::jthread call_time_thread_;
+    void runTimerThread(std::stop_token token);
+    void stopTimerThread();
+
 
 };
 

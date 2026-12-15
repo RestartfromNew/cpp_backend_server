@@ -2475,7 +2475,7 @@ push_enqueued means queued to a socket Worker. apns_accepted means Apple returne
 ### 29.8 Current limits
 
 - Online is checked once; missing client ACK or a later disconnect does not trigger delayed VoIP fallback.
-- The30-second deadline is checked before VoIP sending and during answer arbitration; there is no timer-driven call termination or timeout broadcast; explicit ending cleans up CallMap only after confirmed persistence.
+- The30-second ringing deadline is checked by a timer that waits one second between scans, as well as before VoIP sending and during answer arbitration. Ringing expiry emits call.timeout; confirmed asynchronous persistence removes the CallMap entry. Delivery is not guaranteed exactly at30 seconds. See section29.14.
 - Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation/refusal/hangup now use call.endCall. Noise/SDP/ICE forwarding is available; busy policy, persistent push retry and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
 - Current identity/device validation does not implement friendship/business call authorization checks.
 - A pre-send snapshot does not eliminate races with later cancellation, account switching or binding revocation; strict send fencing is not implemented.
@@ -2996,3 +2996,33 @@ Local end stops capture immediately and submits one call.endCall. Remote termina
 Acceptance order: Noise vectors and identity/tamper/replay tests; foreground permissions and denial/revocation; two-way audio on Wi-Fi; cellular↔Wi-Fi and forced TURN; explicitly accepted foreground video and background stop; multi-device answer and early-event buffering; reordered/duplicate/missing signal handling; duplicate readiness, end/established races and complete media/key teardown.
 
 This section changes documentation only. Libraries, the client profile, iOS permissions/audio routing and real-device end-to-end behavior must still be implemented and verified by the client team.
+
+### 29.14 Ringing timeout event: call.timeout (2026-12-14)
+
+This is a server-originated event on an authenticated WebSocket, not a new client request or an HTTP endpoint.
+
+At call creation the server sets a30-second monotonic-clock ringing deadline. The Pool timer waits one second between scans and only ends expired Ringing calls. Scheduling, scan and delivery delays mean the event is not guaranteed exactly at30 seconds. Connecting and Calling are unaffected.
+
+Answer and timeout decisions use the same per-call lock. An accepted answer enters Connecting and prevents ringing expiry. A timeout enters CallEnded, so later answers return call_answer_unavailable. Answers after the deadline are rejected even before the timer scans the entry.
+
+The server attempts to notify A's original calling device and all B target devices stored for this call:
+
+```json
+{
+  "type": "call.timeout",
+  "payload": {
+    "call_id": "550e8400-e29b-41d4-a716-446655440000",
+    "state": "timeout"
+  }
+}
+```
+
+There is no success, request_id, duration or end_reason field. The event state string is timeout; the internal terminal state is CallEnded. A stops ringback and shows no answer. B stops ringing and dismisses the incoming-call UI, optionally showing a local missed call. This is neither refusal nor answeredElsewhere.
+
+Match call_id before cleanup. End the corresponding CallKit call using the existing local UUID mapping and an appropriate role-specific reason (unanswered for an unanswered incoming call), settle pending system actions, cancel timers, stop capture and release PeerConnection and temporary Noise keys. Do not ACK this event or echo call.endCall. Repeated terminal events are harmless; late incoming/answered/established events must not resurrect an ended call or affect a different call.
+
+Notifications run outside call locks; one device's send exception does not stop other targets. Delivery requires a currently routable WebSocket. There is no VoIP cancellation push, offline replay or reconnect status lookup. Clients still establish an authenticated WebSocket after VoIP wakeup and retain bounded local ringing cleanup. A delayed VoIP invitation is not proof the call remains answerable.
+
+Persistence is asynchronous: end_reason=timeout, duration_seconds=0 and connected_at remains null. Confirmed persistence removes the matching in-memory entry. Enqueue/save failures are logged without automatic retry. Receiving this event does not confirm database commit; close the UI without waiting for persistence. Connecting/media-readiness timeouts remain client-managed, distinct from ringing expiry.
+
+Test unanswered expiry, all online B devices closing, answer/timeout races, accepted calls surviving the ringing deadline, duplicate/late terminal events and local cleanup when offline delivery is missed.
