@@ -84,7 +84,7 @@ private:
     void handleWakeup();
     void handleTask();
     void acceptingSessions(PendingWebsocket session);
-    void removeSession(int fd);
+    void removeSession(int fd, bool pong_timed_out = false);
     void handleReadable(int fd);
     void handleWritable(int fd);
     void setWriteInterest(int fd, bool enabled);

@@ -69,6 +69,7 @@ struct ParsedCallMediaState {
     boost::uuids::uuid sender_device_id{};
     std::uint64_t report_seq{};
     std::string media_state;
+    std::optional<std::uint64_t> probe_id;
 };
 
 // Noise消息由客户端密码库生成；服务端仅解析身份、通话编号和握手字节。
@@ -122,7 +123,7 @@ class WebSocketDispatcher {
     using QueryCallState = std::function<void(const boost::uuids::uuid&,
         const boost::uuids::uuid&, const boost::uuids::uuid&)>;
     using ReportMediaState = std::function<void(const boost::uuids::uuid&,
-        const boost::uuids::uuid&, const boost::uuids::uuid&, const std::uint64_t&)>;
+        const boost::uuids::uuid&, const boost::uuids::uuid&, const std::uint64_t&, std::optional<std::uint64_t>, bool)>;
     using EndCall = std::function<bool(const boost::uuids::uuid&,const boost::uuids::uuid&,const boost::uuids::uuid&)>;
     explicit WebSocketDispatcher(ServiceThreadPool &threadPool,AuthMiddleWare &AuthMiddleWare,SessionIdentityService &sessionIdentityService, AvatarUpload avatarUpload = {}, AlertPush alertPush = {});
     void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {}, HandshakeCall handshakeCall = {}, SignalCall signalCall = {}, ConnectedCall connectedCall = {}, ReportMediaState reportMediaState = {}, QueryCallState queryCallState = {});

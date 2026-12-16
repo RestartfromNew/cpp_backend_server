@@ -63,6 +63,9 @@ struct CallRecord {
     CallState call_state;
     std::uint64_t caller_report_seq = 0;
     std::uint64_t receiver_report_seq = 0;
+    std::uint64_t prod_id=0;
+    unsigned int detection_misses = 0;
+    boost::uuids::uuid detection_target_device_id{};
     //signaling表示用户的websocket连接是否在
     bool caller_signaling=false;
     bool receiver_signaling=false;
@@ -79,5 +82,7 @@ struct CallRecord {
     std::optional<std::chrono::steady_clock::time_point> reconnect_time_end;
     std::chrono::steady_clock::time_point callEnded_time;
     std::chrono::seconds duration{0};
+    std::optional<std::chrono::steady_clock::time_point> detection_response_deadline;
+    std::optional<std::chrono::steady_clock::time_point> next_detection;
 };
 #endif //CPP_BACKEND_SERVER_CALL_H

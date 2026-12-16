@@ -243,7 +243,7 @@ void WebsocketWorker::worker() {
     }
 
 }
-void WebsocketWorker::removeSession(int fd) {
+void WebsocketWorker::removeSession(int fd, bool pong_timed_out) {
     //取消监听，删除fd,自动析构
     std::uint64_t sessionId = 0;
     boost::uuids::uuid device_id;
@@ -254,7 +254,7 @@ void WebsocketWorker::removeSession(int fd) {
     }
 
     backend::logging::Logger::write(backend::logging::Level::Info, "websocket", "session_removing", {{"worker_id", worker_id_}, {"fd", fd}, {"session_id", sessionId}});
-    pool_.removeIndex(device_id,worker_id_,fd,sessionId);
+    pool_.removeIndex(device_id,worker_id_,fd,sessionId,pong_timed_out);
     ::epoll_ctl(epoll_fd_,EPOLL_CTL_DEL,fd,nullptr);
     closing_sessions_.erase(fd);
     websocket_sessions_map.erase(fd);
@@ -595,8 +595,10 @@ void WebsocketWorker::handleReadable(int fd) {
             [this](const boost::uuids::uuid& call_id,
                    const boost::uuids::uuid& user_id,
                    const boost::uuids::uuid& device_id,
-                   const std::uint64_t& report_seq) {
-                pool_.reportRtcDisconnect(call_id, user_id, device_id, report_seq);
+                   const std::uint64_t& report_seq, std::optional<std::uint64_t> probe_id,
+                   bool media_connected) {
+                if (media_connected) pool_.confirmMediaProbe(call_id, user_id, device_id, probe_id.value());
+                else pool_.reportRtcDisconnect(call_id, user_id, device_id, report_seq, probe_id);
             },
             [this](const boost::uuids::uuid& call_id,
                    const boost::uuids::uuid& user_id,
@@ -713,7 +715,6 @@ void WebsocketWorker::handleTimer() {
             continue;
         }
         if (session->PongTimeout(now,pong_timeout_)) {
-            //超时检测
             expiredFds.push_back(fd);
             continue;
         }
@@ -733,7 +734,8 @@ void WebsocketWorker::handleTimer() {
     }
 
     for (const int fd: expiredFds) {
-        removeSession(fd);
+        const bool pong_timed_out = !revoke_deadlines_.contains(fd);
+        removeSession(fd, pong_timed_out);
     }
     for (const int fd: writableFds) {
         setWriteInterest(fd,true);

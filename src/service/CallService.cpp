@@ -30,7 +30,7 @@ bool CallService::finishCall(const CallEndRecord& record) {
         record.duration.count() < 0 || record.ended_at.time_since_epoch().count() <= 0 ||
         (record.connected_at && *record.connected_at > record.ended_at) ||
         (record.end_reason != "cancelled" && record.end_reason != "refused" && record.end_reason != "hangup" &&
-         record.end_reason != "timeout"))
+         record.end_reason != "timeout" && record.end_reason != "probe_timeout"))
         throw std::invalid_argument("Invalid call end record");
     return repository_.finishCall(record);
 }

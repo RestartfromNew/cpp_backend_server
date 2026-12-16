@@ -414,12 +414,15 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                 const auto parsed = parseCallMediaState(payload,
                     std::get<boost::uuids::uuid>(authResult.result), reply);
                 if (!parsed) return;
+                backend::logging::Logger::write(backend::logging::Level::Info, "dispatcher",
+                    "call_media_state_received", {{"operation_id", boost::uuids::to_string(parsed->call_id)}});
                 nlohmann::json response{{"type", "call.mediaState.result"}, {"success", false},
                     {"request_id", boost::uuids::to_string(parsed->request_id)},
                     {"call_id", boost::uuids::to_string(parsed->call_id)}};
                 try {
                     if (!reportMediaState) throw std::logic_error("Media state callback is not configured");
-                    reportMediaState(parsed->call_id, parsed->sender_id,parsed->sender_device_id, parsed->report_seq);
+                    reportMediaState(parsed->call_id, parsed->sender_id,parsed->sender_device_id, parsed->report_seq, parsed->probe_id,
+                        parsed->media_state == "connected");
                     // void接口正常返回仅表示调用完成，不代表重连或通话恢复成功。
                     response["success"] = true;
                 } catch (const std::exception&) {
@@ -444,6 +447,8 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                 const auto parsed = parseCallState(payload,
                     std::get<boost::uuids::uuid>(authResult.result), reply);
                 if (!parsed) return;
+                backend::logging::Logger::write(backend::logging::Level::Info, "dispatcher",
+                    "call_state_query_received", {{"operation_id", boost::uuids::to_string(parsed->call_id)}});
                 try {
                     if (!queryCallState) throw std::logic_error("Call state query callback is not configured");
                     // Pool负责返回状态；void回调本身不提供查询结果，不伪造成功状态。
@@ -550,6 +555,9 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                     // Parse已验证并解码Base64；转发原字符串，不把authorization带给对方。
                     const bool forwarded = signalCall(parsed->call_id, parsed->sender_id,
                         parsed->sender_device_id, parsed->signal_type, payload.at("packet_base64").get_ref<const std::string&>());
+                    backend::logging::Logger::write(backend::logging::Level::Info, "dispatcher",
+                        "call_signal_result", {{"operation_id", boost::uuids::to_string(parsed->call_id)},
+                            {"kind", parsed->signal_type}, {"success", forwarded}});
                     response["success"] = forwarded;
                     if (!forwarded) {
                         response["error"] = {{"code", "call_signal_unavailable"},
@@ -1075,16 +1083,26 @@ std::optional<ParsedCallMediaState> WebSocketDispatcher::parseCallMediaState(
         if (parsed.sender_id.is_nil() || parsed.request_id.is_nil() ||
             parsed.call_id.is_nil() || parsed.sender_device_id.is_nil())
             throw std::invalid_argument("RTC disconnect identifiers must be non-nil UUIDs");
+        const auto state = payload.find("media_state");
+        if (state == payload.end() || !state->is_string())
+            throw std::invalid_argument("media_state must be a string");
+        parsed.media_state = state->get<std::string>();
+        if (parsed.media_state != "connected" && parsed.media_state != "disconnected")
+            throw std::invalid_argument("media_state must be connected or disconnected");
+        const auto probe = payload.find("probe_id");
+        if (parsed.media_state == "connected" || probe != payload.end()) {
+            if (probe == payload.end() || !probe->is_number_unsigned() ||
+                probe->get<std::uint64_t>() == 0)
+                throw std::invalid_argument("probe_id must be a positive integer");
+            parsed.probe_id = probe->get<std::uint64_t>();
+            return parsed;
+        }
         const auto seq = payload.find("report_seq");
         if (seq == payload.end() ||
             !(seq->is_number_unsigned() || seq->is_number_integer()) ||
             (seq->is_number_unsigned() ? seq->get<std::uint64_t>() == 0 : seq->get<std::int64_t>() <= 0))
             throw std::invalid_argument("report_seq must be a positive integer");
         parsed.report_seq = seq->get<std::uint64_t>();
-        const auto state = payload.find("media_state");
-        if (state == payload.end() || !state->is_string() || *state != "disconnected")
-            throw std::invalid_argument("media_state must be disconnected");
-        parsed.media_state = state->get<std::string>();
         return parsed;
     } catch (const std::invalid_argument& error) {
         nlohmann::json response{{"type", "call.mediaState.result"}, {"success", false},

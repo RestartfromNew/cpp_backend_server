@@ -54,7 +54,7 @@ class WebSocketPool {
     void push_To_User(const boost::uuids::uuid &user_id,  nlohmann::json);
     void addIndex(const boost::uuids::uuid &device_id,const boost::uuids::uuid &user_id,std::size_t worker_id,int fd,std::uint64_t session_id);
     // 必须匹配 worker/fd/session_id 才删除，避免旧连接清理覆盖同设备新连接。
-    void removeIndex(const boost::uuids::uuid &device_id,std::size_t worker_id,int fd,std::uint64_t session_id);
+    void removeIndex(const boost::uuids::uuid &device_id,std::size_t worker_id,int fd,std::uint64_t session_id, bool pong_timed_out = false);
     // HTTP/owner threads only; never wait from a WebSocket worker.
     bool closeSession(const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
     void createNewCall(const CallRecord & call_record, std::vector<CallReceiverDevice> receiver_devices);
@@ -63,11 +63,16 @@ class WebSocketPool {
     bool HandShakeCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid & user_id, const boost::uuids::uuid & device_id,const std::string &packet_base64);
     bool SignalCall(const boost::uuids::uuid& call_id, const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id, const std::string& signal_type, const std::string& packet_base64);
-    void reportRtcDisconnect(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id,const std::uint64_t &report_seq);
+    void reportRtcDisconnect(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id,const std::uint64_t &report_seq,
+        std::optional<std::uint64_t> probe_id = std::nullopt);
 
     void queryCallState(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
     CallConnectedStatus ConnectedCall(const boost::uuids::uuid& call_id,
         const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id);
+    bool isDeviceCalling(const boost::uuids::uuid &device_id);
+    void confirmMediaProbe(const boost::uuids::uuid& call_id, const boost::uuids::uuid& user_id,
+        const boost::uuids::uuid& device_id, std::uint64_t probe_id);
+    void CallDisconnectionDetection(const boost::uuids::uuid &device_id);
 
 private:
     //device_id 和worker的归谁关系
@@ -91,13 +96,17 @@ private:
     // 查找用shared_lock；插入/删除用unique_lock。取得shared_ptr后先释放Map锁，再锁记录。
     std::shared_mutex calls_mutex_;
     std::unordered_map<boost::uuids::uuid, std::shared_ptr<CallEntry>> CallMap;
+    // 由 calls_mutex_ 保护。已有记录锁时可以取 Map 锁，反向顺序禁止。
+    std::unordered_map<boost::uuids::uuid, boost::uuids::uuid> active_call_by_device_;
+    void removeActiveCallDevices(const CallRecord& call);
+    bool isDeviceOnline(const boost::uuids::uuid& device_id);
+    void enqueueCallEndSave(const std::shared_ptr<CallEntry>& entry, const CallEndRecord& end_record);
     std::mutex timer_mutex_;
     std::condition_variable_any timer_cv_;
     // 成员按声明逆序析构，线程必须先于它使用的条件变量和互斥锁析构。
     std::jthread call_time_thread_;
     void runTimerThread(std::stop_token token);
     void stopTimerThread();
-    bool isDeviceOnline(const boost::uuids::uuid &device_id);
 
 
 

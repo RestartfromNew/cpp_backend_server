@@ -1197,6 +1197,8 @@ success只表示持久化完成，不代表对方收到、解密或已读。权�
 
 ### 18.8 Ping、Pong、Close与断线
 
+Pong 超时后的通话探测和退出流程见第 29.16 节。
+
 | opcode | 当前处理 |
 |---|---|
 | Ping 0x9 | 立即排队同payload的Pong，不进入业务鉴权 |
@@ -3342,7 +3344,7 @@ sequenceDiagram
 
 ### 29.15 客户端主动中断上报和单端恢复（2026-12-15）
 
-**实现边界：当前依赖客户端主动上报。服务器尚未实现由WebSocket断开主动驱动通话恢复，也未实现双方同时断连的完整处理。没有跨进程恢复、离线事件重放或信令连接代次隔离。以下流程仅针对已接听的原A设备和胜出B设备，不能换设备恢复。** 本节更新恢复相关旧说明；普通初次接通继续使用29.11、29.12节。
+本节介绍客户端主动上报媒体断开后的恢复。Pong 超时触发的服务端探测和双方离线结束见第 29.16 节。恢复限于原主叫和实际接听设备，当前缺少跨进程恢复、离线重放及恢复代次隔离。
 
 #### 1. A发现媒体中断，主动上报
 
@@ -3417,4 +3419,28 @@ alive只表示内存记录仍可继续，不表示媒体已恢复；普通尚存
 
 双方关闭对应CallKit/通话UI、采集、PeerConnection和临时密钥，不再回发endCall。duration为秒，当前包含等待重连的时间；数据库end_reason仍为timeout，不能仅依赖历史记录区分响铃/重连超时。异步保存成功后删Map；保存失败没有持久化重试保障。断网设备可能错过事件，需要上线查询及本地超时兜底。
 
-验收顺序：A在线/B离线→B恢复WebSocket→查询alive→A offer/B answer/ICE→双方connected→established；双方WebSocket在线但媒体中断；单方就绪不能误恢复；重复上报不延长期限；恢复成功后不再触发旧超时；超时后查到历史记录；非参与者不能查询。服务器主动断线处理和双方同时断连不属于本轮验收通过范围。
+验收顺序：A在线/B离线→B恢复WebSocket→查询alive→A offer/B answer/ICE→双方connected→established；双方WebSocket在线但媒体中断；单方就绪不能误恢复；重复上报不延长期限；恢复成功后不再触发旧超时；超时后查到历史记录；非参与者不能查询。服务端探测和双方离线结束的验收见第 29.16 节。
+
+### 29.16 Pong 超时与服务端媒体探测
+
+客户端通过 WebSocket 库处理 Ping/Pong 控制帧。Worker 每 5 秒检查一次心跳，空闲超过 30 秒时发送 Ping，等待 Pong 达到 10 秒后关闭连接。实际检测时刻受扫描间隔和调度影响。服务端通过设备 ID、Worker、文件描述符和 Session ID 核对本次删除对应当前在线连接，成功移除后才触发通话检测。普通 Close、网络 I/O 错误和设备撤销使用各自的会话清理路径。
+
+探测适用于已接听的原主叫和胜出被叫设备，通话状态为 Connecting 或 Calling。发现一方下线后，服务器将该端 signaling 设为 false。若对端仍在线且当前未在重连，服务器向在线设备发送：
+
+```json
+{"type":"call.mediaProbe","payload":{"call_id":"通话UUID","probe_id":1,"response_timeout_seconds":5}}
+```
+
+客户端应立即检查本机当前的 WebRTC 媒体连接状态，用同一个 probe_id 回应。以下示例用 connected 表示媒体正常，检测到媒体断开则填 disconnected：
+
+```json
+{"type":"call.mediaState","payload":{"authorization":"Bearer <ACCESS_TOKEN>","request_id":"请求UUID","call_id":"通话UUID","device_id":"当前设备UUID","probe_id":1,"media_state":"connected"}}
+```
+
+- probe_id 使用服务端下发的正整数。探测回复仅接受当前探测目标设备在截止前提交的结果，旧编号和过期回复会被拒绝。主动上报媒体断开仍使用第 29.15 节的 report_seq 格式。
+- 服务端返回 call.mediaState.result。有效的 connected 回复清除当前回复期限和连续超时计数，保留通话状态。如果对端持续离线，15 秒后再次探测。双方都在线时，定时循环清理待探测状态。
+- 有效的 disconnected 回复终止探测并进入第 29.15 节的 30 秒重连流程。在线设备收到 call.reconnecting，payload 带 probe_id、reason=peer_signaling_offline 和 reconnect_timeout_seconds=30。掉线端恢复认证 WebSocket 后发送 call.callState，再复用原主叫发起的信令交换及双方 call.connected 流程。
+- 第一次 5 秒未回复时，服务器用新 probe_id 补发一次，再给 5 秒。第二次仍未回复且一端仍在线时，结束通话，发送 call.ended，payload 中的 reason 为 probe_timeout，数据库 end_reason 也是 probe_timeout。Pool 每轮等待约 1 秒扫描，实际触发会受扫描与调度影响。
+- Pong 超时触发通话检测时，如果双方已都离线，服务端立即结束并清理设备通话索引，异步使用 end_reason=timeout 落库。日志记录 call_both_devices_offline。设备重新上线后用 call.callState 查询，落库前可能暂时返回 call_state_unavailable。客户端仍须有本地结束兜底。
+
+探测报文和结束通知通过当前在线 WebSocket 投递。验证时按 call_id 关联日志，关注 call_media_probe_sent、call_media_probe_timeout、call_reconnect_report、call_reconnect_completed 和 call_both_devices_offline。建议分别测试 Pong 正常、一次超时后第二次回复、两次超时、媒体正常后复查、媒体断开后恢复、双方离线结束，以及旧 Session 超时但新 Session 已注册。

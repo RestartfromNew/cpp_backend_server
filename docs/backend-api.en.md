@@ -1063,6 +1063,8 @@ Unknown string type reaches UnKnown without a reply: **unsupported_type is not e
 
 ### 18.8 Ping, Pong, Close and disconnects
 
+See section 29.16 for the call workflow after Pong timeout.
+
 | Opcode | Handling |
 |---|---|
 | Ping0x9 | Queue Pong with the same payload; bypass business authentication |
@@ -3047,7 +3049,7 @@ Test unanswered expiry, all online B devices closing, answer/timeout races, acce
 
 ### 29.15 Client-reported interruption and single-end recovery (2026-12-15)
 
-**Implemented scope: recovery requires a client report. Automatic call recovery triggered by server-observed WebSocket disconnection and full simultaneous-disconnection handling are NOT implemented. No offline replay, cross-process recovery or recovery-generation isolation is provided. Only the original caller device and selected answering device may resume.** This section supersedes earlier blanket statements that no status query/recovery exists.
+**Scope.** This section covers client-reported media loss. Section 29.16 covers server probes triggered by Pong timeout and ending calls when both devices are offline. Recovery remains limited to the original caller and selected answering device, with no offline replay, cross-process recovery or recovery-generation isolation.
 
 Send the complete wire JSON below over an authenticated WebSocket. Unlike older call endpoints, these two endpoints use an outer type and inner payload:
 
@@ -3104,4 +3106,28 @@ On expiry the timer ends the call and sends the original caller and winning rece
 
 Stop CallKit/UI, capture, PeerConnection and temporary keys without echoing endCall. Duration includes recovery waiting. Database end_reason remains timeout. Persistence/removal is asynchronous without durable retry; offline endpoints may miss the event. Local deadlines and the status query remain necessary.
 
-Test reporter-online/peer-offline, peer socket restoration/query, caller-led signaling, both-ready completion, online signaling/media loss, one-ready waiting, duplicate reports without deadline extension, successful recovery cancelling old timeout, timeout history lookup and authorization rejection. Server-initiated disconnection and simultaneous-disconnection recovery remain explicitly out of scope.
+Test reporter-online/peer-offline, peer socket restoration/query, caller-led signaling, both-ready completion, online signaling/media loss, one-ready waiting, duplicate reports without deadline extension, successful recovery cancelling old timeout, timeout history lookup and authorization rejection. See 29.16 for server probe and both-offline termination tests.
+
+### 29.16 Pong timeout and server media probe
+
+The WebSocket library handles Ping/Pong control frames. The worker checks heartbeat every 5 seconds, sends Ping after more than 30 seconds idle and closes after 10 seconds awaiting Pong, subject to scan and scheduling delay. The server checks the device, worker, file descriptor and session ID against the current online entry. Only a matched removal due to Pong timeout triggers this call workflow. Normal Close, I/O errors and device revocation use their respective session cleanup paths.
+
+For a Connecting or Calling call, the server marks the disconnected participant's signaling flag false. If the other selected device is online and recovery has yet to start, it receives:
+
+```json
+{"type":"call.mediaProbe","payload":{"call_id":"call UUID","probe_id":1,"response_timeout_seconds":5}}
+```
+
+Check the current local WebRTC media state and respond promptly with the same probe_id. Use connected for healthy media and disconnected for media loss:
+
+```json
+{"type":"call.mediaState","payload":{"authorization":"Bearer <ACCESS_TOKEN>","request_id":"request UUID","call_id":"call UUID","device_id":"local device UUID","probe_id":1,"media_state":"connected"}}
+```
+
+- A probe reply uses the positive integer probe_id and must come from the current probe target before the deadline. Expired or stale replies are rejected. Spontaneous loss reports continue to use report_seq as described in 29.15.
+- A valid connected reply returns call.mediaState.result, clears the deadline and consecutive timeout counter, and preserves the call state. After 15 seconds, the server probes again if the peer remains offline. When both devices are online, the timer clears pending probe state.
+- A valid disconnected reply enters the existing 30-second recovery flow in 29.15. The online device receives call.reconnecting with probe_id, reason=peer_signaling_offline and reconnect_timeout_seconds=30. The returning peer restores its authenticated socket and sends call.callState, then both endpoints follow the existing caller-led signaling and call.connected flow.
+- After the first 5-second expiry, the server retries once with a fresh probe_id and another 5-second window. The second expiry ends the call if one endpoint remains online. The server sends call.ended with payload.reason=probe_timeout and saves the same end_reason. The call timer waits roughly one second between scans, so deadlines are subject to scheduling delay.
+- When Pong-triggered detection finds both devices offline, it ends the call and removes the active device index immediately. It logs call_both_devices_offline and asynchronously saves end_reason=timeout. A returning endpoint can query call.callState, which may temporarily return call_state_unavailable before persistence.
+
+Probe and end events require a routable WebSocket. Exercise normal Pong, successful second probe, two expiries, healthy media followed by another probe, loss followed by recovery, both endpoints offline, and an old session expiring after the replacement session registers. Relevant logs include call_media_probe_sent, call_media_probe_timeout, call_reconnect_report, call_reconnect_completed and call_both_devices_offline.
