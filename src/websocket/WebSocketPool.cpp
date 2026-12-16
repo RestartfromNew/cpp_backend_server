@@ -161,6 +161,7 @@ void WebSocketPool::createNewCall(const CallRecord & call_record, std::vector<Ca
     CallRecord record = call_record;
     record.call_state = CallState::Ringing;
     record.caller_connected = false;
+    record.caller_signaling=true;
     record.receiver_connected = false;
     record.connected_at.reset();
     record.receiver_devices = std::move(receiver_devices);
@@ -280,6 +281,7 @@ bool WebSocketPool::answerNewCall(const boost::uuids::uuid &call_id,const boost:
         // 检查和修改在同一把记录锁内，只有一个设备能从Ringing进入Connecting。
         call.receiver_device_id = receiver_device_id;
         call.call_state = CallState::Connecting;
+        call.receiver_signaling = true;
     } // 先释放记录锁，再构造并投递通知。
 
     const nlohmann::json toCaller{
@@ -358,6 +360,10 @@ bool WebSocketPool::EndCall(const boost::uuids::uuid &call_id,const boost::uuids
                 std::chrono::duration_cast<std::chrono::system_clock::duration>(
                     call.callEnded_time - *call.connected_at);
         }
+        call.caller_connected = false;
+        call.receiver_connected = false;
+        call.reconnect = false;
+        call.reconnect_time_end.reset();
         call.call_state = CallState::CallEnded;
     } // 状态修改完成，下面的通知均在锁外发送。
 
@@ -523,6 +529,9 @@ CallConnectedStatus WebSocketPool::ConnectedCall(const boost::uuids::uuid& call_
         if ((!is_caller && !is_receiver) || device_id.is_nil() ||
             call.caller_device_id.is_nil() || call.receiver_device_id.is_nil())
             return CallConnectedStatus::Unavailable;
+        if (call.reconnect && call.reconnect_time_end &&
+            std::chrono::steady_clock::now() >= *call.reconnect_time_end)
+            return CallConnectedStatus::Unavailable;
         if (call.call_state == CallState::Calling)
             return CallConnectedStatus::Connected; // 重复上报不重新计时、不重复广播。
         if (call.call_state != CallState::Connecting)
@@ -530,11 +539,14 @@ CallConnectedStatus WebSocketPool::ConnectedCall(const boost::uuids::uuid& call_
 
         if (is_caller) call.caller_connected = true;
         else call.receiver_connected = true;
-        if (!call.caller_connected || !call.receiver_connected)
+        if (!call.caller_connected || !call.receiver_connected ||
+            (call.reconnect && (!call.caller_signaling || !call.receiver_signaling)))
             return CallConnectedStatus::Waiting;
 
         // 两个flag的检查与状态转换在同一把记录锁内，只执行一次。
-        call.connected_at = std::chrono::steady_clock::now();
+        if (!call.connected_at) call.connected_at = std::chrono::steady_clock::now();
+        call.reconnect = false;
+        call.reconnect_time_end.reset();
         call.call_state = CallState::Calling;
         caller_device_id = call.caller_device_id;
         receiver_device_id = call.receiver_device_id;
@@ -583,15 +595,26 @@ void WebSocketPool::runTimerThread(std::stop_token token) {
                 boost::uuids::uuid caller_device_id{};
                 std::vector<boost::uuids::uuid> receiver_device_ids;
                 CallEndRecord end_record{};
+                bool reconnect_timed_out = false;
                 {
                     std::lock_guard call_lock(entry->mutex);
                     //作用域锁，只锁这条记录
                     auto& call = entry->record;
 
-                    if (call.call_state != CallState::Ringing ||std::chrono::steady_clock::now() < call.ring_deadline) continue;
+                    const auto now = std::chrono::steady_clock::now();
+                    const bool ringing_timed_out = call.call_state == CallState::Ringing && now >= call.ring_deadline;
+                    reconnect_timed_out =
+                        (call.call_state == CallState::Connecting || call.call_state == CallState::Calling) &&
+                        call.reconnect && call.reconnect_time_end && now >= *call.reconnect_time_end;
+                    if (!ringing_timed_out && !reconnect_timed_out) continue;
+
                     caller_device_id = call.caller_device_id;
-                    for (const auto& device : call.receiver_devices) {
-                        receiver_device_ids.push_back(device.device_id);
+                    if (reconnect_timed_out) {
+                        receiver_device_ids.push_back(call.receiver_device_id);
+                    } else {
+                        for (const auto& device : call.receiver_devices) {
+                            receiver_device_ids.push_back(device.device_id);
+                        }
                     }
 
                     end_record.call_id = call.call_id;
@@ -600,9 +623,19 @@ void WebSocketPool::runTimerThread(std::stop_token token) {
                     end_record.ended_at = std::chrono::system_clock::now();
                     end_record.duration = std::chrono::seconds{0};
                     end_record.end_reason = "timeout";
-                    // 没有接通，因此connected_at保持为空。
-                    call.callEnded_time = std::chrono::steady_clock::now();
+                    call.callEnded_time = now;
                     call.duration = std::chrono::seconds{0};
+                    if (reconnect_timed_out && call.connected_at) {
+                        const auto elapsed = now - *call.connected_at;
+                        call.duration = std::chrono::duration_cast<std::chrono::seconds>(elapsed);
+                        end_record.duration = call.duration;
+                        end_record.connected_at = end_record.ended_at -
+                            std::chrono::duration_cast<std::chrono::system_clock::duration>(elapsed);
+                    }
+                    call.caller_connected = false;
+                    call.receiver_connected = false;
+                    call.reconnect = false;
+                    call.reconnect_time_end.reset();
                     call.call_state = CallState::CallEnded;
                 }
                 try {
@@ -643,13 +676,21 @@ void WebSocketPool::runTimerThread(std::stop_token token) {
                     );
                 }
                 try {
-                    const nlohmann::json response{
+                    nlohmann::json response{
                         {"type", "call.timeout"},
                         {"payload", {
                             {"call_id", boost::uuids::to_string(end_record.call_id)},
                             {"state", "timeout"}
                         }}
                     };
+
+                    if (reconnect_timed_out) {
+                        response = {{"type", "call.ended"}, {"payload", {
+                            {"call_id", boost::uuids::to_string(end_record.call_id)},
+                            {"duration", end_record.duration.count()},
+                            {"reason", "reconnect_timeout"}
+                        }}};
+                    }
 
                     // 锁外通知双方；单台设备失败不影响其他设备。
                     receiver_device_ids.push_back(caller_device_id);
@@ -676,4 +717,189 @@ void WebSocketPool::runTimerThread(std::stop_token token) {
         }
         lock.lock();
     }
+}
+
+void WebSocketPool::reportRtcDisconnect(const boost::uuids::uuid& call_id,const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id,const std::uint64_t& report_seq) {
+    // report_seq按每通话、每上报设备去重；本轮恢复不延长已有截止时间。
+    boost::uuids::uuid target_device_id;
+    bool sender_is_caller = false;
+    std::shared_ptr<CallEntry> entry;
+    {
+        //找不到记录
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it == CallMap.end()) return ;
+        entry = it->second;
+    }
+    {
+        //锁住记录
+        std::lock_guard lock(entry->mutex);
+        auto& call = entry->record;
+        if (call.caller_id == user_id && call.caller_device_id == device_id) {
+            sender_is_caller = true;
+            target_device_id = call.receiver_device_id;
+        } else if (call.receiver_id == user_id && call.receiver_device_id == device_id) {
+            target_device_id = call.caller_device_id;
+        } else {
+            return;
+        }
+        // 锁内更新上报者的序号，必须通过可写引用访问record。
+        auto& last_report_seq = sender_is_caller? call.caller_report_seq: call.receiver_report_seq;
+        if (report_seq <= last_report_seq) {
+            return; // 重复或迟到的上报，不再处理。
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        if (call.call_state != CallState::Connecting && call.call_state != CallState::Calling) return;
+        if (call.reconnect && call.reconnect_time_end && now >= *call.reconnect_time_end) return;
+        last_report_seq = report_seq;
+        if (!call.reconnect) {
+            call.caller_connected = false;
+            call.receiver_connected = false;
+            call.reconnect = true;
+            call.reconnect_time_end = now + std::chrono::seconds{30};
+        }
+        call.call_state = CallState::Connecting; // 复用既有握手/信令及双方就绪接口。
+        if (sender_is_caller) call.caller_signaling = true;
+        else call.receiver_signaling = true;
+    }
+    if (!isDeviceOnline(target_device_id)) {
+        // 查在线目录时不持有通话锁，离线后再锁定本条通话修改状态。
+        {
+            std::lock_guard lock(entry->mutex);
+            auto& call = entry->record;
+            if (call.call_state == CallState::CallEnded || !call.reconnect) return;
+            bool& target_signaling = sender_is_caller? call.receiver_signaling : call.caller_signaling;
+            //这里两个是引用，所以可以直接修改
+            target_signaling = false;
+            //转入恢复流程
+        }
+        const nlohmann::json notification{
+            {"type", "call.reconnecting"},
+            {"payload", {
+                {"call_id", boost::uuids::to_string(call_id)},
+                {"report_seq", report_seq},
+                {"reason", "peer_signaling_offline"},
+                {"reconnect_timeout_seconds", 30}
+            }}
+        };
+        // device_id是上报者；target_device_id是掉线的对方。
+        push_To_Device(device_id, notification);
+        return;
+
+    }
+    else {
+        //对方还在线
+        {
+            std::lock_guard lock(entry->mutex);
+            auto& call = entry->record;
+            if (call.call_state == CallState::CallEnded || !call.reconnect) return;
+            bool& target_signaling = sender_is_caller? call.receiver_signaling : call.caller_signaling;
+            //这里两个是引用，所以可以直接修改
+            target_signaling = true;
+        }
+        const nlohmann::json notification{
+            {"type", "call.peerMediaDisconnected"},
+            {"payload", {
+            {"call_id", boost::uuids::to_string(call_id)},
+            {"sender_device_id", boost::uuids::to_string(device_id)},
+            {"report_seq", report_seq},
+            {"reconnect_timeout_seconds", 30}
+            }}
+        };
+
+        // 发给B，不是上报者A。
+        push_To_Device(target_device_id, notification);
+
+        return;
+
+    }
+}
+bool WebSocketPool::isDeviceOnline(const boost::uuids::uuid &device_id) {
+    std::lock_guard lock(mutex_);
+    auto record=online_connections_.find(device_id);
+    if (record == online_connections_.end()) {
+        return false;
+    }
+    return true;
+}
+
+void WebSocketPool::queryCallState(const boost::uuids::uuid& call_id,
+    const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
+    std::shared_ptr<CallEntry> entry;
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto it = CallMap.find(call_id);
+        if (it != CallMap.end()) entry = it->second;
+    }
+    if (entry) {
+        bool can_reconnect = false;
+        boost::uuids::uuid peer_device_id{};
+        bool notify_peer = false;
+        {
+            std::lock_guard lock(entry->mutex);
+            auto& call = entry->record;
+            if (!((call.caller_id == user_id && call.caller_device_id == device_id) ||
+                  (call.receiver_id == user_id && call.receiver_device_id == device_id)))
+                throw std::invalid_argument("Call does not belong to this device");
+            const auto now = std::chrono::steady_clock::now();
+            can_reconnect = (call.call_state == CallState::Connecting || call.call_state == CallState::Calling) &&
+                (!call.reconnect_time_end || now < *call.reconnect_time_end);
+            if (can_reconnect) {
+                const bool is_caller = call.caller_id == user_id && call.caller_device_id == device_id;
+                if (is_caller) call.caller_signaling = true;
+                else call.receiver_signaling = true;
+                peer_device_id = is_caller ? call.receiver_device_id : call.caller_device_id;
+                notify_peer = call.reconnect;
+            }
+        }
+        if (can_reconnect) {
+            const nlohmann::json notification{
+                {"type", "call.reconnecting"}, {"payload", {
+                    {"call_id", boost::uuids::to_string(call_id)},
+                    {"state", "alive"}, {"reconnecting", true}
+                }}
+            };
+            push_To_Device(device_id, notification);
+            // 原主叫统一发起恢复offer，双方都需知道可以继续信令交换。
+            if (notify_peer && !peer_device_id.is_nil()) push_To_Device(peer_device_id, notification);
+            return;
+        }
+    }
+    // 未命中或已结束/超时：锁外投递查库，禁止阻塞Pool的锁。
+    service_thread_pool_.receiveTask([this, call_id, user_id, device_id] {
+        nlohmann::json response{{"type", "call.callState.result"}, {"success", false},
+            {"payload", {{"call_id", boost::uuids::to_string(call_id)}}}};
+        try {
+            const auto record = service_thread_pool_.callService.queryEndedCall(call_id, user_id, device_id);
+            if (!record) {
+                response["error"] = {{"code", "call_state_unavailable"},
+                    {"message", "No accessible ended call record is available"}};
+            } else {
+                response["success"] = true;
+                auto& body = response["payload"];
+                body["state"] = "ended";
+                body["reconnecting"] = false;
+                body["caller_id"] = boost::uuids::to_string(record->caller_id);
+                body["receiver_id"] = boost::uuids::to_string(record->receiver_id);
+                body["call_type"] = record->call_type;
+                body["duration_seconds"] = record->duration.count();
+                body["end_reason"] = record->end_reason;
+                // 时间为Unix毫秒；未接通时connected_at为null。
+                body["started_at"] = std::chrono::duration_cast<std::chrono::milliseconds>(record->started_at->time_since_epoch()).count();
+                body["ended_at"] = std::chrono::duration_cast<std::chrono::milliseconds>(record->ended_at->time_since_epoch()).count();
+                body["connected_at"] = nullptr;
+                if (record->connected_at)
+                    body["connected_at"] = std::chrono::duration_cast<std::chrono::milliseconds>(record->connected_at->time_since_epoch()).count();
+            }
+        } catch (const std::exception&) {
+            response["error"] = {{"code", "call_state_query_failed"}, {"message", "Unable to query call state"}};
+        }
+        try {
+            push_To_Device(device_id, response);
+        } catch (const std::exception&) {
+            backend::logging::Logger::write(backend::logging::Level::Error,
+                "WebSocketPool", "call_state_notify_failed");
+        }
+    });
 }

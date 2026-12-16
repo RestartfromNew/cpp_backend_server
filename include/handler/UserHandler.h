@@ -37,6 +37,7 @@ public:
     HttpResponse Register(const HttpRequest& request);
     HttpResponse LoginByEmail(const HttpRequest& request);
     HttpResponse FindUserByUsername(const HttpRequest& request,const boost::uuids::uuid&);
+    HttpResponse FindUserByEmail(const HttpRequest& request,const boost::uuids::uuid&);
     HttpResponse RequestFriendship(const HttpRequest& request,const boost::uuids::uuid&);
     HttpResponse FetchUnprocessedFriendship(const HttpRequest& request,const boost::uuids::uuid&);
     HttpResponse FetchFriends(const HttpRequest& request,const boost::uuids::uuid& my_uuid);

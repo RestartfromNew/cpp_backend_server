@@ -511,6 +511,49 @@ HttpResponse UserHandler::FindUserByUsername(const HttpRequest& request,const bo
 
 
 }
+HttpResponse UserHandler::FindUserByEmail(const HttpRequest& request,const boost::uuids::uuid& my_uuid) {
+    backend::logging::Scope operationLog{"UserHandler", "FindUserByEmail"};
+    HttpResponse response;
+    if (request.body.empty()) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request,
+        "missing_request_body",
+            "Request body is required"
+        );
+    }
+    const nlohmann::json body =nlohmann::json::parse(request.body,nullptr,false);
+    if (body.is_discarded() || !body.is_object()) {
+        return ErrorResponseMaker(
+            HttpStatus::Bad_Request,
+            "invalid_json",
+            "Request body must be a valid JSON object"
+        );
+    }
+    const auto emailIterator =body.find("email");
+    if (emailIterator == body.end() ||!emailIterator->is_string() ||emailIterator->get_ref<const std::string&>().empty()) {
+        return ErrorResponseMaker(
+            HttpStatus::Bad_Request,
+            "missing_email",
+            "email must be a non-empty string"
+        );
+    }
+    std::string email =emailIterator->get<std::string>();
+    auto result=userService_.findUserByEmail(email);
+    if (result==std::nullopt)
+        return ErrorResponseMaker(HttpStatus::Not_Found,"user_not_found","User not found");
+    if (result->id==my_uuid) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request,"cannot_find_myself","Can not Search for Myself");
+    }
+    nlohmann::json response_body;
+    response_body["id"] = boost::uuids::to_string(result->id);
+    response_body["display_name"] =result->display_name;
+    response_body["username"] = result->username;
+    response.body = response_body.dump();
+    response.status=HttpStatus::Ok;
+    return response;
+
+
+
+}
 HttpResponse UserHandler::RequestFriendship(const HttpRequest& request,const boost::uuids::uuid& my_uuid) {
     backend::logging::Scope operationLog{"UserHandler", "RequestFriendship"};
     HttpResponse response;

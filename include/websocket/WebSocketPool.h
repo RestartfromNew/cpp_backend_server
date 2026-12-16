@@ -63,7 +63,9 @@ class WebSocketPool {
     bool HandShakeCall(const boost::uuids::uuid &call_id,const boost::uuids::uuid & user_id, const boost::uuids::uuid & device_id,const std::string &packet_base64);
     bool SignalCall(const boost::uuids::uuid& call_id, const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id, const std::string& signal_type, const std::string& packet_base64);
+    void reportRtcDisconnect(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id,const std::uint64_t &report_seq);
 
+    void queryCallState(const boost::uuids::uuid &call_id,const boost::uuids::uuid &user_id,const boost::uuids::uuid &device_id);
     CallConnectedStatus ConnectedCall(const boost::uuids::uuid& call_id,
         const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id);
 
@@ -95,6 +97,8 @@ private:
     std::jthread call_time_thread_;
     void runTimerThread(std::stop_token token);
     void stopTimerThread();
+    bool isDeviceOnline(const boost::uuids::uuid &device_id);
+
 
 
 };

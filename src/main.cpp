@@ -325,6 +325,15 @@ int main()
            );
         router.addProtectedRoute(
            HttpMethod::GET,
+          "/find_user_by_email",
+          [&userHandler](const HttpRequest& request,const boost::uuids::uuid& uuid)->HttpResponse {
+              HttpResponse response =userHandler.FindUserByEmail(request,uuid);
+              response.headers["Content-Type"] ="application/json";
+              return response;
+          }
+           );
+        router.addProtectedRoute(
+           HttpMethod::GET,
           "/fetch_unprocessed_friend_request",
           [&userHandler](const HttpRequest& request,const boost::uuids::uuid& uuid)->HttpResponse {
               HttpResponse response =userHandler.FetchUnprocessedFriendship(request,uuid);

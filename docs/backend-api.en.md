@@ -61,6 +61,7 @@ Let the client calculate `Content-Length`. For ordinary protected routes, use `a
 | GET | `/refresh_token` | Not required | Validate a Refresh Token and issue a new Access Token |
 | GET | `/user` | Not required | Legacy email-based user lookup for debugging; not recommended for further integration |
 | GET | `/find_user_by_username` | Required | Find a user; requires a JSON body |
+| GET | `/find_user_by_email` | Required | Find a user by exact email; requires a JSON body |
 | POST | `/request_friendship` | Required | Create a friend request |
 | GET | `/fetch_unprocessed_friend_request` | Required | Fetch incoming pending requests; no body |
 | POST | `/process_friendship_request` | Required | Accept, reject, or cancel a request |
@@ -536,6 +537,22 @@ Lookup uses an exact username match without automatic lowercasing. Errors:
 
 Database exceptions use the common HTTP-layer mapping. GET bodies have limited interoperability;
 this describes the implementation, not the recommended long-term API design.
+
+### 12.1.1 GET `/find_user_by_email`
+
+Requires `Authorization: Bearer <access_token>`, just like username lookup. Supply `Content-Type: application/json` and a JSON body (not query parameters):
+
+```json
+{"email":"bob@example.com"}
+```
+
+Success (200) returns the same public fields as username lookup:
+
+```json
+{"id":"0776df58-9cbe-4f81-b613-4439f6c3b566","username":"bob_chat01","display_name":"Bob"}
+```
+
+Email lookup uses an exact parameterized match; it does not trim whitespace or lowercase the input. The response does not include email. Errors: 400 missing_request_body / invalid_json for an empty body or invalid JSON object; 400 missing_email for a missing, non-string or empty email; 400 cannot_find_myself for self lookup; 404 user_not_found for no match. Invalid or missing access tokens use the common authentication response. Database exceptions use the common HTTP-layer mapping. GET body interoperability limitations are the same as for username lookup.
 
 ### 12.2 POST `/request_friendship`
 
@@ -2356,7 +2373,7 @@ No schema migration is needed. The application database role needs SELECT on exi
 
 A sends call.requestCall over the existing authenticated WebSocket. The server inserts app.call_records, queries B's active devices and active VoIP bindings, saves a process-local Pool record, then notifies online devices over WebSocket and queues APNs VoIP sends for offline devices through ServiceThreadPool.
 
-Initial invitations and call.answerCall are implemented; see section29.9. Refusal/cancellation/hangup now use call.endCall; see section29.10. Noise/SDP/ICE forwarding is in section29.11; readiness uses call.connected (section29.12); ringing ACK and general status lookup remain unavailable. Do not send proposed call.accept, call.end or call.ringing_ack messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
+Initial invitations and call.answerCall are implemented; see section29.9. Refusal/cancellation/hangup now use call.endCall; see section29.10. Noise/SDP/ICE forwarding is in section29.11; readiness uses call.connected (section29.12); ringing ACK remains unavailable; limited call.callState lookup is described in section29.15. Do not send proposed call.accept, call.end or call.ringing_ack messages expecting implementation. Section27.11 remains the ordinary-alert test; this section adds VoIP testing.
 
 ### 29.2 Prepare the receiver
 
@@ -2447,7 +2464,7 @@ APNs uses the binding environment, apns-push-type=voip, apns-topic=<actualBundle
 1. Enable Push Notifications and the Voice over IP background mode, configure CallKit and retain a PKPushRegistry registered for .voIP. Background call audio also needs the Audio background mode.
 2. Parse type and payload in the PushKit callback; use the supplied call_id as the CallKit UUID. Waking the app does not automatically connect WebSocket.
 3. Promptly report the incoming call to CallKit and correctly complete the PushKit callback. Do not wait for authentication, WebSocket or WebRTC first. Correctly handle duplicate/stale invitations according to PushKit/CallKit requirements rather than silently dropping the callback.
-4. **On an incoming VoIP push, the client must proactively establish or restore an authenticated WebSocket; do not wait until the user taps Answer.** PushKit wakes the app and delivers the invitation but does not create this connection. Reuse a working socket for the current account/device, or restore the appropriate credentials, refresh the access token if needed and complete the section18 handshake. Establish signaling in parallel with prompt CallKit reporting, never before reporting as a prerequisite. Later call.callpicked events require a registered online connection. Retry connection failures within the background execution time allowed by the system; receipt is not guaranteed. There is no call state lookup, missed-event replay or reconnect reconciliation endpoint.
+4. **On an incoming VoIP push, the client must proactively establish or restore an authenticated WebSocket; do not wait until the user taps Answer.** PushKit wakes the app and delivers the invitation but does not create this connection. Reuse a working socket for the current account/device, or restore the appropriate credentials, refresh the access token if needed and complete the section18 handshake. Establish signaling in parallel with prompt CallKit reporting, never before reporting as a prerequisite. Later call.callpicked events require a registered online connection. Retry connection failures within the background execution time allowed by the system; receipt is not guaranteed. Limited call.callState lookup for the original selected devices is now available (29.15); no missed-event replay is provided.
 5. On answer, send call.answerCall through the authenticated WebSocket as described in section29.9. Refusal/cancellation/hangup use call.endCall (section29.10). Complete CallKit actions correctly and provide local test cleanup; answer success means connecting, not connected media. PushKit calls do not use the ordinary alert Notification Service Extension/mutable-content path.
 6. Both notification transports should use one local call manager keyed by call_id. Clean up old-account UI and serialize new bindings on account switch. receiver_id is context, not an authentication credential.
 
@@ -2476,7 +2493,7 @@ push_enqueued means queued to a socket Worker. apns_accepted means Apple returne
 
 - Online is checked once; missing client ACK or a later disconnect does not trigger delayed VoIP fallback.
 - The30-second ringing deadline is checked by a timer that waits one second between scans, as well as before VoIP sending and during answer arbitration. Ringing expiry emits call.timeout; confirmed asynchronous persistence removes the CallMap entry. Delivery is not guaranteed exactly at30 seconds. See section29.14.
-- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation/refusal/hangup now use call.endCall. Noise/SDP/ICE forwarding is available; busy policy, persistent push retry and reconnect state recovery remain unavailable. Locally clean up test UI; do not simulate cancellation with another VoIP push.
+- Single-process answer arbitration and call.callpicked delivery to other online devices are implemented. Caller cancellation/refusal/hangup now use call.endCall. Noise/SDP/ICE forwarding is available; busy policy, persistent push retry and full reconnect state recovery remain unavailable; see29.15 for the limited client-reported flow. Locally clean up test UI; do not simulate cancellation with another VoIP push.
 - Current identity/device validation does not implement friendship/business call authorization checks.
 - A pre-send snapshot does not eliminate races with later cancellation, account switching or binding revocation; strict send fencing is not implemented.
 - Explicit ending asynchronously saves the result and removes its Map entry on success. Missing ends, write failures or crashes may leave records; restart clears memory but does not reconcile database history.
@@ -2653,7 +2670,7 @@ Success means the in-memory call was ended and synchronous notification enqueue 
 | call_end_failed | Callback/processing exception; state may already be terminal before notification failed |
 | server_busy | Task not accepted; correlation fields may be absent |
 
-Early parsing failures may omit request_id and auth may return type=error. **End requests are not idempotent**: repeating a successful request, even with the same request_id, generally returns unavailable. Do not retry forever or revive ended UI after duplicate failure. Response loss is ambiguous; there is no status lookup or missed-event replay.
+Early parsing failures may omit request_id and auth may return type=error. **End requests are not idempotent**: repeating a successful request, even with the same request_id, generally returns unavailable. Do not retry forever or revive ended UI after duplicate failure. Response loss is ambiguous; limited state lookup is documented in29.15; no missed-event replay exists.
 
 #### Ringing notifications by role
 
@@ -3021,8 +3038,70 @@ There is no success, request_id, duration or end_reason field. The event state s
 
 Match call_id before cleanup. End the corresponding CallKit call using the existing local UUID mapping and an appropriate role-specific reason (unanswered for an unanswered incoming call), settle pending system actions, cancel timers, stop capture and release PeerConnection and temporary Noise keys. Do not ACK this event or echo call.endCall. Repeated terminal events are harmless; late incoming/answered/established events must not resurrect an ended call or affect a different call.
 
-Notifications run outside call locks; one device's send exception does not stop other targets. Delivery requires a currently routable WebSocket. There is no VoIP cancellation push, offline replay or reconnect status lookup. Clients still establish an authenticated WebSocket after VoIP wakeup and retain bounded local ringing cleanup. A delayed VoIP invitation is not proof the call remains answerable.
+Notifications run outside call locks; one device's send exception does not stop other targets. Delivery requires a currently routable WebSocket. There is no VoIP cancellation push or offline replay; limited reconnect lookup is documented in29.15. Clients still establish an authenticated WebSocket after VoIP wakeup and retain bounded local ringing cleanup. A delayed VoIP invitation is not proof the call remains answerable.
 
 Persistence is asynchronous: end_reason=timeout, duration_seconds=0 and connected_at remains null. Confirmed persistence removes the matching in-memory entry. Enqueue/save failures are logged without automatic retry. Receiving this event does not confirm database commit; close the UI without waiting for persistence. Connecting/media-readiness timeouts remain client-managed, distinct from ringing expiry.
 
 Test unanswered expiry, all online B devices closing, answer/timeout races, accepted calls surviving the ringing deadline, duplicate/late terminal events and local cleanup when offline delivery is missed.
+
+
+### 29.15 Client-reported interruption and single-end recovery (2026-12-15)
+
+**Implemented scope: recovery requires a client report. Automatic call recovery triggered by server-observed WebSocket disconnection and full simultaneous-disconnection handling are NOT implemented. No offline replay, cross-process recovery or recovery-generation isolation is provided. Only the original caller device and selected answering device may resume.** This section supersedes earlier blanket statements that no status query/recovery exists.
+
+Send the complete wire JSON below over an authenticated WebSocket. Unlike older call endpoints, these two endpoints use an outer type and inner payload:
+
+```json
+{"type":"call.mediaState","payload":{"authorization":"Bearer <ACCESS_TOKEN>","request_id":"request UUID","call_id":"call UUID","device_id":"local device UUID","report_seq":1,"media_state":"disconnected"}}
+```
+
+Only disconnected is supported. report_seq is a positive integer increasing independently for each call and reporting device; retries reuse the original sequence, including across socket reconnects. Duplicate/older reports are ignored. The first recovery report clears both readiness flags, sets Connecting and reconnect=true, starts a30-second deadline and preserves the original connected_at. Later reports in that recovery neither restart the deadline nor clear readiness again. The reporter's signaling flag becomes true; the peer's flag follows the online directory snapshot.
+
+call.mediaState.result uses top-level request_id/call_id/success. success=true only means the void callback returned, including ignored/no-op reports; it does not prove media recovery or even a state transition. Errors include invalid_request, server_busy, call_media_state_failed; authentication/session failures use type=error.
+
+If the peer socket is offline, the reporter receives:
+
+```json
+{"type":"call.reconnecting","payload":{"call_id":"call UUID","report_seq":1,"reason":"peer_signaling_offline","reconnect_timeout_seconds":30}}
+```
+
+If online, the peer receives:
+
+```json
+{"type":"call.peerMediaDisconnected","payload":{"call_id":"call UUID","sender_device_id":"reporter UUID","report_seq":1,"reconnect_timeout_seconds":30}}
+```
+
+The online peer checks local media and queries call state before coordinating negotiation. The30 seconds is the recovery budget, not permission to restart a local deadline for every event. Actual remaining time is not returned.
+
+After restoring the original account/device's authenticated socket, B sends:
+
+```json
+{"type":"call.callState","payload":{"authorization":"Bearer <ACCESS_TOKEN>","request_id":"request UUID","call_id":"call UUID","device_id":"local device UUID"}}
+```
+
+Eligible Connecting/Calling entries before the recovery deadline return:
+
+```json
+{"type":"call.reconnecting","payload":{"call_id":"call UUID","state":"alive","reconnecting":true}}
+```
+
+The query sets the querying device's signaling flag true. While reconnect=true, the peer also receives this event to allow caller-led negotiation. Alive means the in-memory call remains eligible, not that media is connected; ordinary active calls can also return it. It resets neither deadline nor readiness. No request_id or remaining time is returned; serialize queries by call_id.
+
+Otherwise an asynchronous Pool→service pool→CallService→CallRepository query fetches only ended records accessible to the user and active device. Response type is call.callState.result with top-level success=true and payload containing call_id, state=ended, reconnecting=false, caller_id, receiver_id, call_type, started_at, connected_at, ended_at, duration_seconds and end_reason. Timestamps are Unix milliseconds; connected_at is null when never connected. Historical end_reason may be empty. Database notifications omit request_id. A missing, unauthorized, not-yet-ended or not-yet-persisted record returns success=false/code=call_state_unavailable, not proof of resumability or termination. Query failures use call_state_query_failed; task enqueue failure can also produce server_busy. Retry only within a bounded budget to cover the asynchronous persistence window, then safely clean up locally.
+
+Resume sequence:
+
+1. B restores its socket and queries. After alive/peer notification, the original caller A alone initiates offer. Serialize recovery and deduplicate events; do not generate simultaneous offers or send requestCall/answerCall again.
+2. Reuse the existing Noise transport state, increasing nonces and encrypted signaling sequences. Exchange encrypted offer/answer/ice via call.signal using the existing wire format and client profile; WebRTC ICE restart may be used. Do not reset counters with old keys or downgrade to plaintext. call.handshake can be forwarded while Connecting, but the server does not coordinate fresh Noise handshakes. If transport state is lost or negotiation cannot be safely disambiguated, end v1's call and let the user start another.
+3. Each endpoint sends the original call.connected only after its own WebRTC is ready again. The first waits; after both flags and signaling flags are true, the server clears reconnect/deadline, enters Calling and broadcasts call.established again. Original connected_at is retained; recovery does not restart duration.
+4. Only established ends the recovery UI. Terminal events win over late alive/established. Suppress stale client callbacks/readiness tasks: no server recovery generation exists to reject old connected reports or signaling, so arbitrary multi-round reordering and simultaneous loss are not guaranteed.
+
+On expiry the timer ends the call and sends the original caller and winning receiver:
+
+```json
+{"type":"call.ended","payload":{"call_id":"call UUID","duration":60,"reason":"reconnect_timeout"}}
+```
+
+Stop CallKit/UI, capture, PeerConnection and temporary keys without echoing endCall. Duration includes recovery waiting. Database end_reason remains timeout. Persistence/removal is asynchronous without durable retry; offline endpoints may miss the event. Local deadlines and the status query remain necessary.
+
+Test reporter-online/peer-offline, peer socket restoration/query, caller-led signaling, both-ready completion, online signaling/media loss, one-ready waiting, duplicate reports without deadline extension, successful recovery cancelling old timeout, timeout history lookup and authorization rejection. Server-initiated disconnection and simultaneous-disconnection recovery remain explicitly out of scope.

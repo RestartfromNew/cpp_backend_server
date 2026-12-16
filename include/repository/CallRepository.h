@@ -18,6 +18,8 @@ public:
     boost::uuids::uuid createCallRecord(const boost::uuids::uuid& caller_id,
         const boost::uuids::uuid& receiver_id, const std::string& call_type);
     std::vector<CallReceiverDevice> findReceiverDevices(const boost::uuids::uuid& user_id);
+    std::optional<CallStateResult> queryEndedCall(const boost::uuids::uuid& call_id,
+        const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id);
     bool finishCall(const CallEndRecord& record);
 private:
     DatabasePool& pool_;

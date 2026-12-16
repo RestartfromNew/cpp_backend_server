@@ -108,3 +108,48 @@ bool CallRepository::finishCall(const CallEndRecord& record) {
     )", parameters);
     return result.rowCount() == 1;
 }
+
+std::optional<CallStateResult> CallRepository::queryEndedCall(const boost::uuids::uuid& call_id,
+    const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
+    backend::logging::Scope operationLog{"CallRepository", "queryEndedCall"};
+    const std::string parameters[] = {boost::uuids::to_string(call_id),
+        boost::uuids::to_string(user_id), boost::uuids::to_string(device_id)};
+    ConnectionLease lease{pool_};
+    const auto result = lease.connection().execute(R"(
+        SELECT c.call_id, c.caller_id, c.receiver_id, c.call_type,
+               floor(EXTRACT(EPOCH FROM c.started_at) * 1000000)::bigint,
+               floor(EXTRACT(EPOCH FROM c.connected_at) * 1000000)::bigint,
+               floor(EXTRACT(EPOCH FROM c.ended_at) * 1000000)::bigint,
+               c.duration_seconds, c.end_reason
+        FROM app.call_records c
+        WHERE c.call_id = $1::uuid AND c.ended_at IS NOT NULL
+          AND (c.caller_id = $2::uuid OR c.receiver_id = $2::uuid)
+          AND EXISTS (
+              SELECT 1 FROM app.user_devices d JOIN app.users u ON u.id = d.user_id
+              WHERE d.device_id = $3::uuid AND d.user_id = $2::uuid
+                AND d.status = 'active' AND u.is_active = TRUE
+          )
+    )", parameters);
+    if (result.rowCount() == 0) return std::nullopt;
+    CallStateResult record{};
+    record.call_id = boost::uuids::string_generator{}(std::string{result.value(0, 0)});
+    record.caller_id = boost::uuids::string_generator{}(std::string{result.value(0, 1)});
+    record.receiver_id = boost::uuids::string_generator{}(std::string{result.value(0, 2)});
+    record.call_type = std::string{result.value(0, 3)};
+    record.call_state = CallState::CallEnded;
+    record.reconnecting = false;
+    record.started_at = std::chrono::system_clock::time_point{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::microseconds{std::stoll(std::string{result.value(0, 4)})})};
+    if (!result.isNull(0, 5)) {
+        record.connected_at = std::chrono::system_clock::time_point{
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                std::chrono::microseconds{std::stoll(std::string{result.value(0, 5)})})};
+    }
+    record.ended_at = std::chrono::system_clock::time_point{
+        std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::microseconds{std::stoll(std::string{result.value(0, 6)})})};
+    record.duration = std::chrono::seconds{std::stoll(std::string{result.value(0, 7)})};
+    if (!result.isNull(0, 8)) record.end_reason = std::string{result.value(0, 8)};
+    return record;
+}

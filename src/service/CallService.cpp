@@ -29,7 +29,16 @@ bool CallService::finishCall(const CallEndRecord& record) {
     if (record.call_id.is_nil() || record.caller_id.is_nil() || record.receiver_id.is_nil() ||
         record.duration.count() < 0 || record.ended_at.time_since_epoch().count() <= 0 ||
         (record.connected_at && *record.connected_at > record.ended_at) ||
-        (record.end_reason != "cancelled" && record.end_reason != "refused" && record.end_reason != "hangup"))
+        (record.end_reason != "cancelled" && record.end_reason != "refused" && record.end_reason != "hangup" &&
+         record.end_reason != "timeout"))
         throw std::invalid_argument("Invalid call end record");
     return repository_.finishCall(record);
+}
+
+std::optional<CallStateResult> CallService::queryEndedCall(const boost::uuids::uuid& call_id,
+    const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
+    backend::logging::Scope operationLog{"CallService", "queryEndedCall"};
+    if (call_id.is_nil() || user_id.is_nil() || device_id.is_nil())
+        throw std::invalid_argument("Call query identifiers must be non-nil UUIDs");
+    return repository_.queryEndedCall(call_id, user_id, device_id);
 }

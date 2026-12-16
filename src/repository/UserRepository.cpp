@@ -108,7 +108,7 @@ std::optional<User> UserRepository::findByEmail(const std::string& email)
     //表示第一个参数，就是email
     auto result = lease.connection().execute(
         R"(
-            SELECT id, username, email
+            SELECT id, display_name, username
             FROM users
             WHERE email = $1
             LIMIT 1
@@ -121,6 +121,7 @@ std::optional<User> UserRepository::findByEmail(const std::string& email)
 
     return User{.id = parseId(result.value(0, 0)),
         .display_name = std::string{result.value(0, 1)},
+        .username = std::string{result.value(0, 2)},
     };
 }
 

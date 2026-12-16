@@ -218,7 +218,9 @@ enum class WebsocketRouter {
     EndCall,
     NoiseHandshake,
     CallSignal,
-    CallConnected
+    CallConnected,
+    ReportMediaState,
+    ConfirmCallState
 };
 WebsocketRouter parseType(const std::string& type) {
     if (type == "call.requestCall")
@@ -245,11 +247,15 @@ WebsocketRouter parseType(const std::string& type) {
         return WebsocketRouter::CallSignal;
     if (type == "call.handshake")
         return WebsocketRouter::NoiseHandshake;
+    if (type == "call.mediaState")
+        return WebsocketRouter::ReportMediaState;
+    if (type == "call.callState")
+        return WebsocketRouter::ConfirmCallState;
     return WebsocketRouter::UnKnown;
 }
 WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload, AlertPush alertPush)
     : threadPool_(threadPool), AuthMiddleWare_(authMiddleWare), sessionIdentityService_(session_identity_service), avatarUpload_(std::move(avatarUpload)), alertPush_(std::move(alertPush)) {}
-void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall, AnswerCall answerCall, EndCall endCall, HandshakeCall handshakeCall, SignalCall signalCall, ConnectedCall connectedCall) {
+void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall, AnswerCall answerCall, EndCall endCall, HandshakeCall handshakeCall, SignalCall signalCall, ConnectedCall connectedCall, ReportMediaState reportMediaState, QueryCallState queryCallState) {
 
     nlohmann::json payload=std::move(frame["payload"]);
     if (!payload.is_object()) {
@@ -258,6 +264,22 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
             {"error", {{"code", "invalid_payload"}}}
         });
         return;
+    }
+
+    // 媒体状态上报和重连查询使用外层type + 内层payload格式。
+    const auto outer_type = payload.find("type");
+    if (outer_type != payload.end() && outer_type->is_string() &&
+        (*outer_type == "call.mediaState" || *outer_type == "call.callState")) {
+        const auto request_type = outer_type->get<std::string>();
+        const auto inner = payload.find("payload");
+        if (inner == payload.end() || !inner->is_object()) {
+            reply(nlohmann::json{{"type", request_type + ".result"}, {"success", false},
+                {"error", {{"code", "invalid_request"}, {"message", "payload must be a JSON object"}}}});
+            return;
+        }
+        nlohmann::json media_payload = *inner;
+        media_payload["type"] = request_type;
+        payload = std::move(media_payload);
     }
 
     auto authorization = payload.find("authorization");
@@ -385,7 +407,63 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
             }
             return; // 不能落入聊天消息分支。
         }
+        case WebsocketRouter::ReportMediaState: {
+            Task task=[this,payload=std::move(payload),
+                authResult,session_user_id,session_device_id,reply,reportMediaState]()mutable {
+                if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
+                const auto parsed = parseCallMediaState(payload,
+                    std::get<boost::uuids::uuid>(authResult.result), reply);
+                if (!parsed) return;
+                nlohmann::json response{{"type", "call.mediaState.result"}, {"success", false},
+                    {"request_id", boost::uuids::to_string(parsed->request_id)},
+                    {"call_id", boost::uuids::to_string(parsed->call_id)}};
+                try {
+                    if (!reportMediaState) throw std::logic_error("Media state callback is not configured");
+                    reportMediaState(parsed->call_id, parsed->sender_id,parsed->sender_device_id, parsed->report_seq);
+                    // void接口正常返回仅表示调用完成，不代表重连或通话恢复成功。
+                    response["success"] = true;
+                } catch (const std::exception&) {
+                    response["error"] = {{"code", "call_media_state_failed"},
+                        {"message", "Unable to process media state report"}};
+                }
+                reply(std::move(response));
+            };
+            try {
+                threadPool_.receiveTask(std::move(task));
+            } catch (const std::exception&) {
+                reply(nlohmann::json{{"type", "call.mediaState.result"}, {"success", false},
+                    {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
+            }
+            return;
+        }
 
+        case WebsocketRouter::ConfirmCallState: {
+            Task task=[this,payload=std::move(payload),
+                authResult,session_user_id,session_device_id,reply,queryCallState]()mutable {
+                if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
+                const auto parsed = parseCallState(payload,
+                    std::get<boost::uuids::uuid>(authResult.result), reply);
+                if (!parsed) return;
+                try {
+                    if (!queryCallState) throw std::logic_error("Call state query callback is not configured");
+                    // Pool负责返回状态；void回调本身不提供查询结果，不伪造成功状态。
+                    queryCallState(parsed->call_id, parsed->sender_id, parsed->sender_device_id);
+                } catch (const std::exception&) {
+                    reply(nlohmann::json{{"type", "call.callState.result"}, {"success", false},
+                        {"request_id", boost::uuids::to_string(parsed->request_id)},
+                        {"call_id", boost::uuids::to_string(parsed->call_id)},
+                        {"error", {{"code", "call_state_query_failed"},
+                            {"message", "Unable to query call state"}}}});
+                }
+            };
+            try {
+                threadPool_.receiveTask(std::move(task));
+            } catch (const std::exception&) {
+                reply(nlohmann::json{{"type", "call.callState.result"}, {"success", false},
+                    {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
+            }
+            return;
+        }
         case WebsocketRouter::AnswerCall: {
             Task task=[this,payload=std::move(payload),
                 authResult,session_user_id,session_device_id,reply,answerCall]()mutable {
@@ -393,7 +471,7 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                 const auto parsed = parseCallAnswer(payload,
                     std::get<boost::uuids::uuid>(authResult.result), reply);
                 if (!parsed) return; // 解析错误已回复，不创建新的通话记录。
-                
+
                 nlohmann::json response{{"type", "call.answerCall.result"}, {"success", false},
                     {"request_id", boost::uuids::to_string(parsed->request_id)},
                     {"call_id", boost::uuids::to_string(parsed->call_id)}};
@@ -985,6 +1063,60 @@ std::optional<ParsedCallSignal> WebSocketDispatcher::parseCallSignal(
     }
 }
 
+std::optional<ParsedCallMediaState> WebSocketDispatcher::parseCallMediaState(
+    const nlohmann::json& payload, const boost::uuids::uuid& sender_id, const Reply& reply) const {
+    ParsedCallMediaState parsed{};
+    try {
+        if (!payload.is_object()) throw std::invalid_argument("Payload must be a JSON object");
+        parsed.sender_id = sender_id; // 不使用客户端提供的用户身份。
+        parsed.request_id = requireUuid(payload, "request_id");
+        parsed.call_id = requireUuid(payload, "call_id");
+        parsed.sender_device_id = requireUuid(payload, "device_id");
+        if (parsed.sender_id.is_nil() || parsed.request_id.is_nil() ||
+            parsed.call_id.is_nil() || parsed.sender_device_id.is_nil())
+            throw std::invalid_argument("RTC disconnect identifiers must be non-nil UUIDs");
+        const auto seq = payload.find("report_seq");
+        if (seq == payload.end() ||
+            !(seq->is_number_unsigned() || seq->is_number_integer()) ||
+            (seq->is_number_unsigned() ? seq->get<std::uint64_t>() == 0 : seq->get<std::int64_t>() <= 0))
+            throw std::invalid_argument("report_seq must be a positive integer");
+        parsed.report_seq = seq->get<std::uint64_t>();
+        const auto state = payload.find("media_state");
+        if (state == payload.end() || !state->is_string() || *state != "disconnected")
+            throw std::invalid_argument("media_state must be disconnected");
+        parsed.media_state = state->get<std::string>();
+        return parsed;
+    } catch (const std::invalid_argument& error) {
+        nlohmann::json response{{"type", "call.mediaState.result"}, {"success", false},
+            {"error", {{"code", "invalid_request"}, {"message", error.what()}}}};
+        if (!parsed.request_id.is_nil()) response["request_id"] = boost::uuids::to_string(parsed.request_id);
+        reply(std::move(response));
+        return std::nullopt;
+    }
+}
+
+std::optional<ParsedCallState> WebSocketDispatcher::parseCallState(
+    const nlohmann::json& payload, const boost::uuids::uuid& sender_id, const Reply& reply) const {
+    ParsedCallState parsed{};
+    try {
+        if (!payload.is_object()) throw std::invalid_argument("Payload must be a JSON object");
+        parsed.sender_id = sender_id; // 不使用客户端提供的用户身份。
+        parsed.request_id = requireUuid(payload, "request_id");
+        parsed.call_id = requireUuid(payload, "call_id");
+        parsed.sender_device_id = requireUuid(payload, "device_id");
+        if (parsed.sender_id.is_nil() || parsed.request_id.is_nil() ||
+            parsed.call_id.is_nil() || parsed.sender_device_id.is_nil())
+            throw std::invalid_argument("Call state identifiers must be non-nil UUIDs");
+        return parsed;
+    } catch (const std::invalid_argument& error) {
+        nlohmann::json response{{"type", "call.callState.result"}, {"success", false},
+            {"error", {{"code", "invalid_request"}, {"message", error.what()}}}};
+        if (!parsed.request_id.is_nil()) response["request_id"] = boost::uuids::to_string(parsed.request_id);
+        reply(std::move(response));
+        return std::nullopt;
+    }
+}
+
 std::optional<ParsedCallEnd> WebSocketDispatcher::parseCallEnd(
     const nlohmann::json& payload, const boost::uuids::uuid& sender_id, const Reply& reply) const {
     ParsedCallEnd parsed{};
@@ -1284,6 +1416,12 @@ bool WebSocketDispatcher::validateSessionRequest(
     if (type == "call.requestCall") {
         deviceField = "caller_device_id";
         responseType = "call.requestCall.result";
+    } else if (type == "call.callState") {
+        deviceField = "device_id";
+        responseType = "call.callState.result";
+    } else if (type == "call.mediaState") {
+        deviceField = "device_id";
+        responseType = "call.mediaState.result";
     } else if (type == "call.connected") {
         deviceField = "device_id";
         responseType = "call.connected.result";

@@ -71,7 +71,7 @@ std::string makeWebSocketAccept(std::string_view clientKey) {
 
 WebsocketWorker::WebsocketWorker(std::size_t worker_id, WebSocketDispatcher &dispatcher,
     AuthMiddleWare &auth_middle_ware,SessionIdentityService &sessionIdentityService,WebSocketPool &web_socket_pool)
-:worker_id_(worker_id),dispatcher_(dispatcher),auth_middle_ware_(auth_middle_ware),sessionIdentityService_(sessionIdentityService),pool_(web_socket_pool) {
+:worker_id_(worker_id),dispatcher_(dispatcher),sessionIdentityService_(sessionIdentityService),auth_middle_ware_(auth_middle_ware),pool_(web_socket_pool) {
     //初始化
     epoll_fd_= ::epoll_create1(EPOLL_CLOEXEC);
     if (epoll_fd_ == -1)
@@ -591,6 +591,17 @@ void WebsocketWorker::handleReadable(int fd) {
                    const boost::uuids::uuid& user_id,
                    const boost::uuids::uuid& device_id) {
                 return pool_.ConnectedCall(call_id, user_id, device_id);
+            },
+            [this](const boost::uuids::uuid& call_id,
+                   const boost::uuids::uuid& user_id,
+                   const boost::uuids::uuid& device_id,
+                   const std::uint64_t& report_seq) {
+                pool_.reportRtcDisconnect(call_id, user_id, device_id, report_seq);
+            },
+            [this](const boost::uuids::uuid& call_id,
+                   const boost::uuids::uuid& user_id,
+                   const boost::uuids::uuid& device_id) {
+                pool_.queryCallState(call_id, user_id, device_id);
             }
         );
     }

@@ -53,6 +53,24 @@ struct ParsedCallEnd {
     boost::uuids::uuid sender_device_id{};
 };
 
+// 重连后查询通话状态，用户身份来自认证结果。
+struct ParsedCallState {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid sender_id{};
+    boost::uuids::uuid sender_device_id{};
+};
+
+// 媒体状态上报；report_seq为正整数，当前支持disconnected。
+struct ParsedCallMediaState {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid call_id{};
+    boost::uuids::uuid sender_id{};
+    boost::uuids::uuid sender_device_id{};
+    std::uint64_t report_seq{};
+    std::string media_state;
+};
+
 // Noise消息由客户端密码库生成；服务端仅解析身份、通话编号和握手字节。
 struct ParsedCallHandshake {
     boost::uuids::uuid request_id{};
@@ -101,15 +119,23 @@ class WebSocketDispatcher {
         const boost::uuids::uuid&, const boost::uuids::uuid&, const std::string&, const std::string&)>;
     using ConnectedCall = std::function<CallConnectedStatus(const boost::uuids::uuid&,
         const boost::uuids::uuid&, const boost::uuids::uuid&)>;
+    using QueryCallState = std::function<void(const boost::uuids::uuid&,
+        const boost::uuids::uuid&, const boost::uuids::uuid&)>;
+    using ReportMediaState = std::function<void(const boost::uuids::uuid&,
+        const boost::uuids::uuid&, const boost::uuids::uuid&, const std::uint64_t&)>;
     using EndCall = std::function<bool(const boost::uuids::uuid&,const boost::uuids::uuid&,const boost::uuids::uuid&)>;
     explicit WebSocketDispatcher(ServiceThreadPool &threadPool,AuthMiddleWare &AuthMiddleWare,SessionIdentityService &sessionIdentityService, AvatarUpload avatarUpload = {}, AlertPush alertPush = {});
-    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {}, HandshakeCall handshakeCall = {}, SignalCall signalCall = {}, ConnectedCall connectedCall = {});
+    void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {}, HandshakeCall handshakeCall = {}, SignalCall signalCall = {}, ConnectedCall connectedCall = {}, ReportMediaState reportMediaState = {}, QueryCallState queryCallState = {});
 private:
     std::optional<ParsedCallConnected> parseCallConnected(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallSignal> parseCallSignal(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallHandshake> parseCallHandshake(const nlohmann::json& payload,
+        const boost::uuids::uuid& sender_id, const Reply& reply) const;
+    std::optional<ParsedCallState> parseCallState(const nlohmann::json& payload,
+        const boost::uuids::uuid& sender_id, const Reply& reply) const;
+    std::optional<ParsedCallMediaState> parseCallMediaState(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallEnd> parseCallEnd(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;

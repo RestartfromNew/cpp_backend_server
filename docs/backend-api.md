@@ -61,6 +61,7 @@ X-User-Email: alice@example.com
 | GET | `/refresh_token` | 不需要 | 验证 Refresh Token 并签发新的 Access Token |
 | GET | `/user` | 不需要 | 旧版按邮箱查询用户的调试接口，不建议继续依赖 |
 | GET | `/find_user_by_username` | 必须 | 按用户名查找用户，要求 JSON Body |
+| GET | `/find_user_by_email` | 必须 | 按邮箱查找用户，要求 JSON Body |
 | POST | `/request_friendship` | 必须 | 创建好友申请 |
 | GET | `/fetch_unprocessed_friend_request` | 必须 | 拉取收到的待处理申请，无需 Body |
 | POST | `/process_friendship_request` | 必须 | 接受、拒绝或取消申请 |
@@ -537,6 +538,31 @@ Write-Host "Login complete: user=$userId device=$deviceId"
 | 404 | user_not_found | 未找到用户 |
 
 数据库异常由 HTTP 层统一处理。GET Body 的兼容性有限，属于当前实现而非推荐的长期接口设计。
+
+### 12.1.1 GET `/find_user_by_email`
+
+与用户名查询一致，需要 `Authorization: Bearer <access_token>`。设置 `Content-Type: application/json`，参数放在 JSON Body 中，不使用查询参数：
+
+```json
+{"email":"bob@example.com"}
+```
+
+成功返回 200，字段与用户名查询相同，不返回邮箱：
+
+```json
+{"id":"0776df58-9cbe-4f81-b613-4439f6c3b566","username":"bob_chat01","display_name":"Bob"}
+```
+
+按邮箱精确匹配，使用参数化SQL，不自动去除空格或转换大小写。
+
+| HTTP | code | 条件 |
+| --- | --- | --- |
+| 400 | missing_request_body / invalid_json | Body为空或不是合法JSON对象 |
+| 400 | missing_email | email缺失、非字符串或为空 |
+| 400 | cannot_find_myself | 查找当前用户自己 |
+| 404 | user_not_found | 未找到用户 |
+
+缺失或无效access token按统一认证规则返回；数据库异常由HTTP层统一处理。GET Body的兼容性限制与用户名查询一致。
 
 ### 12.2 POST `/request_friendship`
 
@@ -2743,7 +2769,7 @@ B成功后停止本机响铃，切到“正在连接”，保留该call_id和本
 | call_answer_failed | 回调缺失或处理异常；可能已改变状态但通知失败，不能直接认定未接听 |
 | server_busy | 接听任务入队失败，响应可能不含request_id/call_id |
 
-当前**不支持接听幂等重试**：同一胜出设备重复提交，也因状态已为Connecting返回call_answer_unavailable。客户端应禁止重复点击、协调CallKit/UI两个入口只发送一次；成功状态不要被重复请求的失败覆盖。超时或断线丢失响应时结果不确定，没有状态查询入口，不要无限重试或自动创建新通话。尚无足够信息判断answeredElsewhere的失败，可做通用本地测试清理；只有明确收到其他设备接听通知才按该语义结束。
+当前**不支持接听幂等重试**：同一胜出设备重复提交，也因状态已为Connecting返回call_answer_unavailable。客户端应禁止重复点击、协调CallKit/UI两个入口只发送一次；成功状态不要被重复请求的失败覆盖。超时或断线丢失响应时结果不确定，受限状态查询见29.15，不要无限重试或自动创建新通话。尚无足够信息判断answeredElsewhere的失败，可做通用本地测试清理；只有明确收到其他设备接听通知才按该语义结束。
 
 #### A原主叫设备收到call.answered
 
@@ -2857,7 +2883,7 @@ A取消未接听呼叫、B拒接来电、A或胜出B设备结束Connecting/Calli
 | call_end_failed | 回调缺失或异常；可能状态已结束但通知投递异常，不能当成通话仍进行中 |
 | server_busy | 结束业务Task未入队；响应可能不含request_id/call_id |
 
-解析早期错误也可能不带request_id，认证可能返回通用type=error。**当前结束接口不幂等**：成功后重发（即使request_id相同）通常会返回call_end_unavailable。不要自动无限重试，不要因重复请求失败恢复已结束UI。超时/断线导致响应丢失时结果不确定，当前无状态查询或离线补取。
+解析早期错误也可能不带request_id，认证可能返回通用type=error。**当前结束接口不幂等**：成功后重发（即使request_id相同）通常会返回call_end_unavailable。不要自动无限重试，不要因重复请求失败恢复已结束UI。超时/断线导致响应丢失时结果不确定，现在可按29.15使用受限状态查询，仍无离线事件补取。
 
 #### 响铃阶段的通知：按接收角色解析
 
@@ -3307,8 +3333,88 @@ sequenceDiagram
 - iOS若已向CallKit上报这通来电，应使用相同的本地UUID映射报告通话结束；按客户端角色选择适当结束原因，被叫未接可使用unanswered。完成待处理系统操作，停止媒体采集并释放PeerConnection、Noise临时密钥和本地计时器。
 - 收到事件后无需回复ACK，也不要再发送call.endCall。相同call_id的重复终止事件应安全忽略；已结束通话不能被迟到的incoming、answered或established重新打开。不要影响其他call_id的通话。
 
-**投递和落库限制：** 通知在通话锁外发送；单台设备发送异常不阻止其他设备。仅能投递到当前可路由的WebSocket设备，没有取消来电的VoIP推送，也没有离线重放或重连状态查询。收到VoIP后仍应主动建立认证WebSocket；客户端必须保留本地响铃超时兜底，不能依赖必收call.timeout。迟到的VoIP也不能保证仍可接听。
+**投递和落库限制：** 通知在通话锁外发送；单台设备发送异常不阻止其他设备。仅能投递到当前可路由的WebSocket设备，没有取消来电的VoIP推送和离线重放；原通话设备的受限重连状态查询见29.15。收到VoIP后仍应主动建立认证WebSocket；客户端必须保留本地响铃超时兜底，不能依赖必收call.timeout。迟到的VoIP也不能保证仍可接听。
 
 服务器将结束记录异步交给业务线程池：end_reason=timeout、duration_seconds=0、connected_at为空。确认落库成功后才删除对应内存记录；投递或保存失败会记日志，当前没有自动重试。客户端收到call.timeout不代表数据库已经提交，不需要等待落库再关闭界面。自动响铃超时与第29.10节的主动取消、拒接、挂断通知分别处理。
 
 客户端验收：无人接听超过30秒后双方结束；B多个在线设备同时关闭；截止时间附近接听只出现一种有效结果；已接听超过30秒不被此计时器结束；重复及迟到事件不复活通话；离线设备未收到通知时能够本地清理。
+
+
+### 29.15 客户端主动中断上报和单端恢复（2026-12-15）
+
+**实现边界：当前依赖客户端主动上报。服务器尚未实现由WebSocket断开主动驱动通话恢复，也未实现双方同时断连的完整处理。没有跨进程恢复、离线事件重放或信令连接代次隔离。以下流程仅针对已接听的原A设备和胜出B设备，不能换设备恢复。** 本节更新恢复相关旧说明；普通初次接通继续使用29.11、29.12节。
+
+#### 1. A发现媒体中断，主动上报
+
+WebSocket仍可用的一端向服务器发送以下完整JSON（这两个新接口使用外层type及内层payload；不要据此更改旧接口格式）：
+
+```json
+{"type":"call.mediaState","payload":{"authorization":"Bearer <ACCESS_TOKEN>","request_id":"请求UUID","call_id":"通话UUID","device_id":"本设备UUID","report_seq":1,"media_state":"disconnected"}}
+```
+
+当前media_state仅支持disconnected；report_seq为正整数，按每通电话、每个上报设备分别递增。相同上报重发保留原序号；重建WebSocket不能将同一通话的序号归零。服务器只处理比该设备上次序号更大的上报。不能以新序号不断重报来延长恢复时间。
+
+服务器验证认证、Session设备及通话参与者。首次进入本轮恢复时，清除caller_connected/receiver_connected，将状态改为Connecting、reconnect=true，设置30秒截止时间，保留首次connected_at。同一轮新上报不会再次清空就绪标记或延长截止时间。上报者signaling=true；对方按当前在线目录设为true或false。在线目录是观察值，不能保证设备下一刻仍在线。
+
+上报回执为call.mediaState.result，request_id/call_id/success在顶层。success=true只表示void回调正常返回；重复、未找到等无操作情况也可能返回true，不证明恢复启动或媒体已恢复。错误可能是invalid_request、server_busy、call_media_state_failed，认证/Session错误使用通用type=error。
+
+对方WebSocket离线时，服务器向上报者发送：
+
+```json
+{"type":"call.reconnecting","payload":{"call_id":"通话UUID","report_seq":1,"reason":"peer_signaling_offline","reconnect_timeout_seconds":30}}
+```
+
+此时显示等待对方恢复；不要重复requestCall或answerCall。30是本轮预算，不是每条事件到达后都重置的本地倒计时，通知没有返回服务器剩余时间。
+
+对方WebSocket在线时，服务器向对方发送：
+
+```json
+{"type":"call.peerMediaDisconnected","payload":{"call_id":"通话UUID","sender_device_id":"上报设备UUID","report_seq":1,"reconnect_timeout_seconds":30}}
+```
+
+对方检查媒体状态，并用下一节查询确认当前通话仍允许恢复。接收此通知不要立即与另一方同时创建offer。
+
+#### 2. B重新上线，查询当前通话
+
+先恢复原账号、原device_id的认证WebSocket，再发送：
+
+```json
+{"type":"call.callState","payload":{"authorization":"Bearer <ACCESS_TOKEN>","request_id":"请求UUID","call_id":"通话UUID","device_id":"本设备UUID"}}
+```
+
+内存中处于Connecting/Calling、参与设备匹配且未过恢复期限时：标记查询者signaling=true，并返回如下事件。本轮reconnect=true时，也通知对方同样的alive事件，让A可以启动恢复协商：
+
+```json
+{"type":"call.reconnecting","payload":{"call_id":"通话UUID","state":"alive","reconnecting":true}}
+```
+
+alive只表示内存记录仍可继续，不表示媒体已恢复；普通尚存的Connecting/Calling查询也可收到它。它不延长截止时间、不清空就绪标记，也不重新计时。无request_id、无剩余秒数，客户端按call_id串行处理查询，不能要求每次都有同名.result成功回执。
+
+内存不可恢复或未命中时，Pool异步查库，仅查询当前用户参与且当前设备有效的已结束记录：
+
+```json
+{"type":"call.callState.result","success":true,"payload":{"call_id":"通话UUID","state":"ended","reconnecting":false,"caller_id":"A用户UUID","receiver_id":"B用户UUID","call_type":"audio","started_at":1800000000000,"connected_at":1800000001000,"ended_at":1800000061000,"duration_seconds":60,"end_reason":"timeout"}}
+```
+
+时间均为Unix毫秒；未接通connected_at=null；历史end_reason可能为空。查库成功/业务错误通知没有request_id。查不到、未落库、无权限或尚未结束时返回success=false及call_state_unavailable；这不能证明已结束或允许恢复。查库失败为call_state_query_failed；提交任务失败也可能返回server_busy或call_state_query_failed。不要盲目创建新通话，可在有限等待范围查询一次以消除异步落库窗口，仍失败则安全清理本地通话。
+
+#### 3. 复用原信令及双方就绪流程
+
+1. B收到alive后进入恢复等待；A收到恢复通知并确认对端在线后，由**原caller A唯一发起offer**。不能双方都发offer。重复事件不能触发第二轮并行协商。
+2. 保留既有Noise传输状态及递增nonce/信令seq，用call.signal发送加密offer/answer/ice，按29.11/29.13处理；可采用WebRTC ICE restart。不得将旧密钥计数器清零，不得降级明文。服务端在Connecting时也可转发call.handshake，但没有自动决定何时重新握手；不要一收到alive就无协调地重建Noise。若原Noise状态丢失、协商代次无法区分或无法安全续用，第一版结束该通话，再由用户发起新通话。
+3. 各端只有本机WebRTC再次满足连接就绪后才上报原call.connected（按29.12的旧格式），不因alive就报ok。第一端得到waiting_for_peer=true，第二端就绪且双方signaling=true后，服务器进入Calling，清除reconnect及截止时间，向双方重新发送call.established。恢复成功不重置首次connected_at，不重新answerCall。
+4. 收到call.established才结束恢复UI；重复回执不重启通话计时。挂断/超时等终止事件优先，迟到alive/established不能复活已结束通话。
+
+**当前限制：没有恢复generation，迟到的旧call.connected或旧信令不能由服务器区分。客户端必须串行恢复、抑制旧回调及旧就绪任务；不能据此声称任意乱序、多轮恢复或双方同时断连已可靠支持。**
+
+#### 4. 恢复超时和结束
+
+计时线程每轮等待1秒扫描Connecting/Calling且reconnect=true、截止时间已到的通话。锁内结束并清除connected/reconnect标记，锁外通知原A设备和胜出B设备：
+
+```json
+{"type":"call.ended","payload":{"call_id":"通话UUID","duration":60,"reason":"reconnect_timeout"}}
+```
+
+双方关闭对应CallKit/通话UI、采集、PeerConnection和临时密钥，不再回发endCall。duration为秒，当前包含等待重连的时间；数据库end_reason仍为timeout，不能仅依赖历史记录区分响铃/重连超时。异步保存成功后删Map；保存失败没有持久化重试保障。断网设备可能错过事件，需要上线查询及本地超时兜底。
+
+验收顺序：A在线/B离线→B恢复WebSocket→查询alive→A offer/B answer/ICE→双方connected→established；双方WebSocket在线但媒体中断；单方就绪不能误恢复；重复上报不延长期限；恢复成功后不再触发旧超时；超时后查到历史记录；非参与者不能查询。服务器主动断线处理和双方同时断连不属于本轮验收通过范围。
