@@ -626,7 +626,11 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                     {"call_id", boost::uuids::to_string(parsed->call_id)}};
                 try {
                     if (!endCall) throw std::logic_error("Call end callback is not configured");
+                    backend::logging::Logger::write(backend::logging::Level::Info, "dispatcher",
+                        "call_end_requested", {{"operation_id", boost::uuids::to_string(parsed->call_id)}});
                     const bool ended = endCall(parsed->call_id, parsed->sender_id, parsed->sender_device_id);
+                    backend::logging::Logger::write(backend::logging::Level::Info, "dispatcher",
+                        "call_end_result", {{"operation_id", boost::uuids::to_string(parsed->call_id)}, {"success", ended}});
                     response["success"] = ended;
                     if (!ended) {
                         response["error"] = {{"code", "call_end_unavailable"},
@@ -691,15 +695,18 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                                 {"protocol_version", envelope.protocol_version},
                                 {"packet_base64", encodePacketBase64(envelope.packet)},
                                 {"attachment_ids", serializeAttachmentIds(envelope)},
-                                {"seq", envelope.seq}
+                                {"seq", envelope.seq},
+                                {"created_at", envelope.created_at_ms}
                             };
                             response["seq"] = result.envelope->seq;
+                            response["created_at"] = result.envelope->created_at_ms;
                             nlohmann::json push{
                                 {"type", "Online_Sync"},
                                 {"success", true},
                                 {"duplicate", false},
                                 {"recipientDeviceId", boost::uuids::to_string(envelope.recipient_device_id)},
                                 {"seq", envelope.seq},
+                                {"created_at", envelope.created_at_ms},
                                 {"envelope", std::move(envelope_body)}
                             };
                             try {
@@ -738,6 +745,7 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                             response["message_id"] = boost::uuids::to_string(result.envelope->message_id);
                             response["envelope_id"] = boost::uuids::to_string(result.envelope->envelope_id);
                             response["seq"] = result.envelope->seq;
+                            response["created_at"] = result.envelope->created_at_ms;
                             break;
                         case NewTextMessageStatus::InvalidRequest:
                             setError("invalid_request", "Invalid message fields");
@@ -840,7 +848,8 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                                 {"protocol_version", envelope.protocol_version},
                                 {"packet_base64", encodePacketBase64(envelope.packet)},
                                 {"attachment_ids", serializeAttachmentIds(envelope)},
-                                {"seq", envelope.seq}
+                                {"seq", envelope.seq},
+                                {"created_at", envelope.created_at_ms}
                             });
                         }
                         response["success"] = true;

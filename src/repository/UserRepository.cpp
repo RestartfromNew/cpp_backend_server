@@ -108,9 +108,10 @@ std::optional<User> UserRepository::findByEmail(const std::string& email)
     //表示第一个参数，就是email
     auto result = lease.connection().execute(
         R"(
-            SELECT id, display_name, username
-            FROM users
-            WHERE email = $1
+            SELECT u.id, u.display_name, u.username
+            FROM app.password_credentials AS p
+            JOIN app.users AS u ON u.id = p.user_id
+            WHERE lower(p.login_email) = lower(btrim($1::text))
             LIMIT 1
         )",
         parameters

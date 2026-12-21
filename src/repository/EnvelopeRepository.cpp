@@ -12,6 +12,14 @@
 #include <set>
 #include <algorithm>
 namespace {
+std::int64_t parseCreatedAt(std::string_view text) {
+    std::int64_t milliseconds = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), milliseconds);
+    if (error != std::errc{} || end != text.data() + text.size())
+        throw DatabaseError(DatabaseErrorKind::DataConversion, "", "Invalid envelope creation time");
+    return milliseconds;
+}
+
 std::int64_t parseSeq(std::string_view text) {
     std::int64_t seq = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), seq);
@@ -114,7 +122,8 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
         }
         const std::string lookupParameters[] = {senderId, recipientId, messageId};
         auto existing = lease.connection().execute(R"(
-            SELECT envelope_id, seq, protocol_version, encode(packet, 'hex')
+            SELECT envelope_id, seq, protocol_version, encode(packet, 'hex'),
+                   floor(EXTRACT(EPOCH FROM created_at) * 1000)::bigint
             FROM app.message_envelopes
             WHERE sender_device_id = $1::uuid
               AND recipient_device_id = $2::uuid AND message_id = $3::uuid
@@ -132,6 +141,7 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
                 .protocol_version = request.protocol_version,
                 .packet = request.packet,
                 .seq = parseSeq(existing.value(0, 1)),
+                .created_at_ms = parseCreatedAt(existing.value(0, 4)),
                 .attachment_ids = attachmentIds
             }};
         }
@@ -148,7 +158,7 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
             FROM app.message_envelopes
             WHERE LEAST(sender_device_id, recipient_device_id) = LEAST($1::uuid, $2::uuid)
               AND GREATEST(sender_device_id, recipient_device_id) = GREATEST($1::uuid, $2::uuid)
-            RETURNING envelope_id, seq
+            RETURNING envelope_id, seq, floor(EXTRACT(EPOCH FROM created_at) * 1000)::bigint
         )", insertParameters);
         if (inserted.rowCount() != 1) {
             throw std::runtime_error("Insert returned unexpected row count");
@@ -161,6 +171,7 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
             .protocol_version = request.protocol_version,
             .packet = request.packet,
             .seq = parseSeq(inserted.value(0, 1)),
+            .created_at_ms = parseCreatedAt(inserted.value(0, 2)),
             .attachment_ids = attachmentIds
         }};
     }); // withTransaction commits before returning the result to Service.
@@ -210,7 +221,8 @@ std::optional<EnvelopePage> EnvelopeRepository::syncEnvelopeRecord(
             )
             SELECT env.envelope_id, env.message_id, env.sender_device_id,
                    env.recipient_device_id, env.protocol_version,
-                   encode(env.packet, 'hex') AS packet_hex, env.seq
+                   encode(env.packet, 'hex') AS packet_hex, env.seq,
+                   floor(EXTRACT(EPOCH FROM env.created_at) * 1000)::bigint
             FROM app.message_envelopes AS env
             LEFT JOIN client_cursors AS cursor
                 ON cursor.peer_device_id = env.sender_device_id
@@ -244,6 +256,7 @@ std::optional<EnvelopePage> EnvelopeRepository::syncEnvelopeRecord(
                 .protocol_version = std::string{result.value(row, 4)},
                 .packet = std::move(packet),
                 .seq = parseSeq(result.value(row, 6)),
+                .created_at_ms = parseCreatedAt(result.value(row, 7)),
                 .attachment_ids = std::move(attachmentIds)
             });
             estimatedWireBytes += estimatedRecordBytes;

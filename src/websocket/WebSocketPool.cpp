@@ -103,6 +103,14 @@ void WebSocketPool::removeIndex(const boost::uuids::uuid& device_id,
             connection.session_id != session_id) return;
         online_connections_.erase(it);
     }
+    {
+        std::shared_lock lock(calls_mutex_);
+        const auto active = active_call_by_device_.find(device_id);
+        if (active != active_call_by_device_.end())
+            backend::logging::Logger::write(backend::logging::Level::Info, "WebSocketPool",
+                "call_session_offline", {{"operation_id", boost::uuids::to_string(active->second)},
+                    {"session_id", session_id}, {"reason", pong_timed_out ? "pong_timeout" : "other_session_close"}});
+    }
     if (pong_timed_out) {
         try {
             CallDisconnectionDetection(device_id);
@@ -287,8 +295,17 @@ bool WebSocketPool::answerNewCall(const boost::uuids::uuid &call_id,const boost:
         if (!device_found) return false;
 
         std::unique_lock index_lock(calls_mutex_);
-        if (active_call_by_device_.contains(call.caller_device_id) ||
-            active_call_by_device_.contains(receiver_device_id)) return false;
+        const auto caller_active = active_call_by_device_.find(call.caller_device_id);
+        const auto receiver_active = active_call_by_device_.find(receiver_device_id);
+        if (caller_active != active_call_by_device_.end() || receiver_active != active_call_by_device_.end()) {
+            const bool caller_busy = caller_active != active_call_by_device_.end();
+            const auto& blocking_call = caller_busy ? caller_active->second : receiver_active->second;
+            backend::logging::Logger::write(backend::logging::Level::Info, "WebSocketPool",
+                "call_answer_device_busy", {{"operation_id", boost::uuids::to_string(call_id)},
+                    {"reason", caller_busy ? "caller_busy" : "receiver_busy"},
+                    {"outcome", boost::uuids::to_string(blocking_call)}});
+            return false;
+        }
 
         const auto caller_index = active_call_by_device_.emplace(call.caller_device_id, call_id).first;
         try {
@@ -319,6 +336,8 @@ bool WebSocketPool::answerNewCall(const boost::uuids::uuid &call_id,const boost:
             {"receiver_device_id", boost::uuids::to_string(receiver_device_id)}
         }}
     };
+    backend::logging::Logger::write(backend::logging::Level::Info, "WebSocketPool",
+        "call_active_index_registered", {{"operation_id", boost::uuids::to_string(call_id)}});
     push_To_Device(caller_device_id, toCaller);
     for (const auto& device_id : other_device_ids) {
         push_To_Device(device_id, toOtherDevice);
@@ -1006,11 +1025,16 @@ bool WebSocketPool::isDeviceCalling(const boost::uuids::uuid &device_id) {
 
 void WebSocketPool::removeActiveCallDevices(const CallRecord& call) {
     std::unique_lock lock(calls_mutex_);
+    int removed = 0;
     for (const auto& device_id : {call.caller_device_id, call.receiver_device_id}) {
         const auto it = active_call_by_device_.find(device_id);
-        if (it != active_call_by_device_.end() && it->second == call.call_id)
+        if (it != active_call_by_device_.end() && it->second == call.call_id) {
             active_call_by_device_.erase(it);
+            ++removed;
+        }
     }
+    backend::logging::Logger::write(backend::logging::Level::Info, "WebSocketPool",
+        "call_active_index_removed", {{"operation_id", boost::uuids::to_string(call.call_id)}, {"count", removed}});
 }
 void WebSocketPool::enqueueCallEndSave(const std::shared_ptr<CallEntry>& entry,
     const CallEndRecord& end_record) {

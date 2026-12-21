@@ -553,7 +553,7 @@ Write-Host "Login complete: user=$userId device=$deviceId"
 {"id":"0776df58-9cbe-4f81-b613-4439f6c3b566","username":"bob_chat01","display_name":"Bob"}
 ```
 
-按邮箱精确匹配，使用参数化SQL，不自动去除空格或转换大小写。
+查询时去除邮箱首尾空格，并忽略大小写。
 
 | HTTP | code | 条件 |
 | --- | --- | --- |
@@ -1261,6 +1261,7 @@ HTTP登录→取得login_ticket→验证/登记设备→保存access_token→确
       "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
       "recipient_device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
       "protocol_version": "TEST-OPAQUE-v1",
+      "created_at": 1797463022460,
       "packet_base64": "AQID",
       "seq": 13
     }
@@ -1268,7 +1269,7 @@ HTTP登录→取得login_ticket→验证/登记设备→保存access_token→确
 }
 ```
 
-count等于本页envelopes数量；无消息也是success=true、count=0、envelopes=[]、has_more=false。固定最多100条，并按估算的Base64 JSON大小约512KiB限制页大小，不能指定limit。按sender_device_id、seq、envelope_id排序，不是跨用户时间线。packet_base64为完整协议包的标准Base64，示例AQID仅为测试字节。当前不返回created_at、received_at或decrypted_at。
+count等于本页envelopes数量；无消息也是success=true、count=0、envelopes=[]、has_more=false。固定最多100条，并按估算的Base64 JSON大小约512KiB限制页大小，不能指定limit。按sender_device_id、seq、envelope_id排序，不是跨用户时间线。packet_base64为完整协议包的标准Base64，示例AQID仅为测试字节。每条信封返回整数 created_at，单位为 Unix 毫秒，取自数据库信封创建时间。聊天界面可按 created_at、message_id 排序，同步分页仍按 seq 游标处理。文本与附件信封使用同一字段。
 
 has_more=true时，保存本页后，对每个发送设备将游标推进到本页已保存的最大seq，保留其他设备游标，再请求下一页。seq在双向设备对中共享，所以接收序号可以有空洞；不要用自己发送成功的seq推进接收游标。has_more=false表示本次查询没有更多匹配消息，不代表以后没有新消息。
 
@@ -1347,6 +1348,7 @@ envelope_ids必填，每次1–100个不重复的非零UUID字符串。事务验
     "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
     "recipient_device_id": "6b73d84c-f23f-4932-8b4c-d320913914e3",
     "protocol_version": "TEST-OPAQUE-v1",
+    "created_at": 1797463022460,
     "packet_base64": "AQID",
     "seq": 13
   }
@@ -2010,7 +2012,7 @@ curl -i --max-time 5 https://aittelegramapi.uk/upload_file
 
 ### 26.6 iOS 接收附件与失败恢复
 
-- 在线接收从 `Online_Sync.envelope` 取信封，断线后使用 `chat.sync.envelope`。两种路径返回 `packet_base64`，客户端解密后取得附件信息。兼容字段 `attachment_ids` 统一为空数组。信封可靠保存后可继续使用现有 ACK。
+- 在线接收从 `Online_Sync.envelope` 取信封，断线后使用 `chat.sync.envelope`。两种路径返回 `packet_base64` 和 `created_at`，客户端解密后取得附件信息。兼容字段 `attachment_ids` 统一为空数组。信封可靠保存后可继续使用现有 ACK。
 - 接收端认证解密 packet_base64，从明文取得附件描述，再按第 26.7 节下载密文。可靠保存信封后可以 ACK，文件下载独立进行。断线补拉和在线接收使用同一套附件处理代码。
 - 上传响应丢失或超时后，使用原 `request_id`、`size_bytes` 和原摘要重新发送 `file.upload.request`。如果返回原任务 `completed`，可用原 `attachment_id` 继续发送信封。如果仍是 `receiving`，等待后再查询，避免并发重发 PUT。任务失败或许可失效后，使用新的 `request_id` 重新申请。对于仍为 `authorized` 的任务，若原 token 丢失，当前没有续签接口可恢复原 token，可用新请求 ID 重新申请。
 - 当前信封仅保存加密 packet；附件描述由客户端解密取得。外层 attachment_ids 为兼容空数组。

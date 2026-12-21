@@ -23,10 +23,16 @@ int main() {
     pool.connection.sameAccount = true;
     pool.connection.friends = false;
     const auto first = service.newTextMessage(user, sender, request);
-    require(first.status == NewTextMessageStatus::Success && first.envelope->seq == 1);
+    require(first.status == NewTextMessageStatus::Success && first.envelope->seq == 1 && first.envelope->created_at_ms == 1797463022460LL);
+    SyncEnvelopeRequest sync_request{};
+    sync_request.device_id = recipient;
+    const auto page = repository.syncEnvelopeRecord(user, sync_request);
+    require(page && page->envelopes.size() == 1 &&
+        page->envelopes.front().created_at_ms == first.envelope->created_at_ms);
     const auto duplicate = service.newTextMessage(user, sender, request);
     require(duplicate.status == NewTextMessageStatus::Duplicate_request &&
         duplicate.envelope->envelope_id == first.envelope->envelope_id &&
+        duplicate.envelope->created_at_ms == first.envelope->created_at_ms &&
         pool.connection.records.size() == 1);
     auto changed = request;
     changed.packet = {4};

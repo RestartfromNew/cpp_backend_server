@@ -615,6 +615,7 @@ void WebsocketWorker::handleReadable(int fd) {
 
         case WebSocketHandleStatus::PeerClosed:
             if (result.output_queued) {
+
                 closing_sessions_.insert(fd);
                 std::cout
                     << "WebSocket Close received; reply queued: session="
@@ -624,6 +625,11 @@ void WebsocketWorker::handleReadable(int fd) {
                     << std::endl;
                 return;
             }
+            // if (pool_.isDeviceCalling(session.deviceId())) {
+            //     pool_.CallDisconnectionDetection(session.deviceId());
+            // }主动断线还没增加，先放着
+            
+
             removeSession(fd);
             return;
 

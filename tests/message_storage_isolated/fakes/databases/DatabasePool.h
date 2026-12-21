@@ -25,6 +25,16 @@ struct FakeConnection {
  if(!commitFault)fault();
  if(sql.starts_with("SET TRANSACTION")){if(!args.empty())throw std::runtime_error("isolation params");return {};}
  if(sql.find("pg_advisory_xact_lock")!=std::string_view::npos){if(args.size()!=2)throw std::runtime_error("lock params");pairLocked=true;return {};}
+ if(sql.find("SELECT ud.device_id")!=std::string_view::npos && args.size()==2)
+     return permission ? FakeResult{{{args[1]}}} : FakeResult{};
+ if(sql.find("WITH client_cursors AS")!=std::string_view::npos){
+     if(args.size()!=3 || sql.find("EXTRACT(EPOCH FROM env.created_at)")==std::string_view::npos)
+         throw std::runtime_error("sync creation time SQL");
+     for(const auto& r:records)
+         if(r.receiver==args[0])
+             return {{{r.id,r.message,r.sender,r.receiver,r.protocol,r.hex,std::to_string(r.seq),"1797463022460"}}};
+     return {};
+ }
  if(!pairLocked)throw std::runtime_error("missing pair lock");
  if(sql.find("FROM app.user_devices")!=std::string_view::npos){
  if(args.size()!=3 || sql.find("FOR SHARE OF ud, u")==std::string_view::npos || sql.find("ud.user_id = $1::uuid")==std::string_view::npos)throw std::runtime_error("device authorization SQL");
@@ -36,9 +46,9 @@ struct FakeConnection {
  if(args.size()!=5||sql.find("MAX(seq)")==std::string_view::npos||sql.find("RETURNING envelope_id, seq")==std::string_view::npos)throw std::runtime_error("insert SQL");
  std::int64_t seq=1;for(const auto& r:records){if((r.sender==args[0]&&r.receiver==args[1])||(r.sender==args[1]&&r.receiver==args[0]))seq=std::max(seq,r.seq+1);}
  std::string id="eeeeeeee-eeee-4eee-8eee-"+std::string(11,'0')+std::to_string(records.size()+1);
- records.push_back({args[0],args[1],args[2],args[3],args[4],id,seq});return {{{id,std::to_string(seq)}}};
+ records.push_back({args[0],args[1],args[2],args[3],args[4],id,seq});return {{{id,std::to_string(seq),"1797463022460"}}};
  }
- if(sql.find("SELECT envelope_id, seq")!=std::string_view::npos){if(args.size()!=3)throw std::runtime_error("lookup params");for(const auto& r:records)if(r.sender==args[0]&&r.receiver==args[1]&&r.message==args[2])return {{{r.id,std::to_string(r.seq),r.protocol,r.hex}}};return {};}
+ if(sql.find("SELECT envelope_id, seq")!=std::string_view::npos){if(args.size()!=3)throw std::runtime_error("lookup params");for(const auto& r:records)if(r.sender==args[0]&&r.receiver==args[1]&&r.message==args[2])return {{{r.id,std::to_string(r.seq),r.protocol,r.hex,"1797463022460"}}};return {};}
  throw std::runtime_error("Unexpected SQL");
  }
  template<class F> auto withTransaction(F f){

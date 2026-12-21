@@ -17,6 +17,7 @@ struct Envelope {
     std::string protocol_version;
     std::vector<std::uint8_t> packet;
     std::int64_t seq;
+    std::int64_t created_at_ms{}; // 数据库创建时间，Unix 毫秒。
     std::vector<boost::uuids::uuid> attachment_ids;
 
 };

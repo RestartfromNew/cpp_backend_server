@@ -61,7 +61,7 @@ Let the client calculate `Content-Length`. For ordinary protected routes, use `a
 | GET | `/refresh_token` | Not required | Validate a Refresh Token and issue a new Access Token |
 | GET | `/user` | Not required | Legacy email-based user lookup for debugging; not recommended for further integration |
 | GET | `/find_user_by_username` | Required | Find a user; requires a JSON body |
-| GET | `/find_user_by_email` | Required | Find a user by exact email; requires a JSON body |
+| GET | `/find_user_by_email` | Required | Find a user by email; requires a JSON body |
 | POST | `/request_friendship` | Required | Create a friend request |
 | GET | `/fetch_unprocessed_friend_request` | Required | Fetch incoming pending requests; no body |
 | POST | `/process_friendship_request` | Required | Accept, reject, or cancel a request |
@@ -552,7 +552,7 @@ Success (200) returns the same public fields as username lookup:
 {"id":"0776df58-9cbe-4f81-b613-4439f6c3b566","username":"bob_chat01","display_name":"Bob"}
 ```
 
-Email lookup uses an exact parameterized match; it does not trim whitespace or lowercase the input. The response does not include email. Errors: 400 missing_request_body / invalid_json for an empty body or invalid JSON object; 400 missing_email for a missing, non-string or empty email; 400 cannot_find_myself for self lookup; 404 user_not_found for no match. Invalid or missing access tokens use the common authentication response. Database exceptions use the common HTTP-layer mapping. GET body interoperability limitations are the same as for username lookup.
+Email lookup trims surrounding spaces and compares case-insensitively. The response does not include email. Errors: 400 missing_request_body / invalid_json for an empty body or invalid JSON object; 400 missing_email for a missing, non-string or empty email; 400 cannot_find_myself for self lookup; 404 user_not_found for no match. Invalid or missing access tokens use the common authentication response. Database exceptions use the common HTTP-layer mapping. GET body interoperability limitations are the same as for username lookup.
 
 ### 12.2 POST `/request_friendship`
 
@@ -1125,6 +1125,7 @@ Success:
       "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
       "recipient_device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
       "protocol_version": "TEST-OPAQUE-v1",
+      "created_at": 1797463022460,
       "packet_base64": "AQID",
       "seq": 13
     }
@@ -1132,7 +1133,7 @@ Success:
 }
 ```
 
-count equals envelopes.length. No matches is success=true, count=0, envelopes=[], has_more=false. A page contains at most100 envelopes and has an estimated Base64 JSON budget of512KiB; there is no client limit parameter. Ordering is sender_device_id, seq, envelope_id, not a global chronological timeline. packet_base64 is standard Base64 of the complete protocol packet; AQID is test bytes. Timestamps are not currently returned.
+count equals envelopes.length. No matches is success=true, count=0, envelopes=[], has_more=false. A page contains at most100 envelopes and has an estimated Base64 JSON budget of512KiB; there is no client limit parameter. Ordering is sender_device_id, seq, envelope_id, not a global chronological timeline. packet_base64 is standard Base64 of the complete protocol packet; AQID is test bytes. Each envelope includes integer created_at in Unix milliseconds from the stored envelope. Sort the chat view by created_at, then message_id. Continue using seq cursors for synchronization. Text and attachment envelopes use the same field.
 
 After saving a page, advance each sender's cursor to the largest saved incoming seq, retain other cursors, and request another page if has_more=true. Both directions share a device-pair sequence, so incoming sequences can have gaps. Never advance incoming cursors using outgoing storage receipts. has_more=false describes this query, not future arrivals.
 
@@ -1211,6 +1212,7 @@ After committing a new envelope, the server sends an unsolicited Text JSON messa
     "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
     "recipient_device_id": "6b73d84c-f23f-4932-8b4c-d320913914e3",
     "protocol_version": "TEST-OPAQUE-v1",
+    "created_at": 1797463022460,
     "packet_base64": "AQID",
     "seq": 13
   }
@@ -1229,7 +1231,7 @@ After committing a new envelope, the server sends an unsolicited Text JSON messa
 | envelope.packet_base64 | Standard Base64 of the complete protocol packet; AQID is test bytes |
 | envelope.seq | Shared bidirectional device-pair sequence, not a global sequence or ratchet counter |
 
-No token, private keys, plaintext or timestamps are included. The sender separately receives newTextMessage.result; the recipient receives Online_Sync. Duplicate submissions currently return duplicate=true to the sender without another push.
+The push includes created_at and excludes tokens, private keys and plaintext. The sender separately receives newTextMessage.result; the recipient receives Online_Sync. Duplicate submissions currently return duplicate=true to the sender without another push.
 
 #### Dispatch incoming JSON by type
 
@@ -1873,7 +1875,7 @@ Use one stable message_id per logical message. Reuse the original encrypted pack
 
 ### 26.6 Receiving attachments and recovering from failures
 
-- Read online envelopes from `Online_Sync.envelope`. Use `chat.sync.envelope` to catch up after reconnecting. Both paths return `packet_base64`. Clients decrypt the attachment metadata. The compatibility `attachment_ids` field is always an empty array. Use the existing ACK after the envelope has been stored reliably.
+- Read online envelopes from `Online_Sync.envelope`. Use `chat.sync.envelope` to catch up after reconnecting. Both paths return `packet_base64` and `created_at`. Clients decrypt the attachment metadata. The compatibility `attachment_ids` field is always an empty array. Use the existing ACK after the envelope has been stored reliably.
 - Authenticate and decrypt packet_base64, obtain the attachment description, and download ciphertext as described in Section 26.7. ACK after reliable envelope persistence; track attachment download separately. Use the same attachment processing for online delivery and offline synchronization.
 - If the upload response is lost or times out, resend `file.upload.request` with the original request ID, size, and optional digest. An existing `completed` task lets the client proceed with its original attachment ID. If it is still `receiving`, wait and query again before attempting another upload. Use a new request ID after failure or expiry. If the original token was lost while the task is still `authorized`, request a new permit with a new request ID because renewal is pending.
 - Envelopes store the encrypted packet. Attachment metadata is decrypted by clients. The outer attachment_ids field is retained as an empty compatibility array.
