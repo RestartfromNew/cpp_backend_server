@@ -239,6 +239,13 @@ int main()
 
         router.addProtectedRoute(
             HttpMethod::GET,
+            "/own_avatar",
+            [&userHandler](const HttpRequest& request, const boost::uuids::uuid& user_id) {
+                return userHandler.getOwnAvatar(request, user_id);
+            }
+        );
+        router.addProtectedRoute(
+            HttpMethod::GET,
             "/prekey_inventory",
             [&userHandler](const HttpRequest& request, const boost::uuids::uuid& user_id)->HttpResponse {
                 return userHandler.getPrekeyNumber(request, user_id);

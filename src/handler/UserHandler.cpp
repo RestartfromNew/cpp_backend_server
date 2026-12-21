@@ -1095,6 +1095,25 @@ HttpResponse UserHandler::bindingIOStoken(const HttpRequest& request, const boos
     }
 }
 
+HttpResponse UserHandler::getOwnAvatar(const HttpRequest& request, const boost::uuids::uuid& user_id) {
+    if (!request.body.empty())
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "unexpected_request_body",
+            "This GET endpoint does not accept a body");
+
+    const auto avatar = userService_.getOwnAvatar(user_id);
+    nlohmann::json body{{"avatar_id", nullptr}, {"updated_at", nullptr}};
+    if (avatar) {
+        body["avatar_id"] = boost::uuids::to_string(avatar->avatar_id);
+        body["updated_at"] = avatar->updated_at_ms;
+    }
+    HttpResponse response;
+    response.status = HttpStatus::Ok;
+    response.headers["Content-Type"] = "application/json";
+    response.headers["Cache-Control"] = "no-store";
+    response.body = body.dump();
+    return response;
+}
+
 HttpResponse UserHandler::getPrekeyNumber(
     const HttpRequest& request, const boost::uuids::uuid& my_uuid) {
     backend::logging::Scope operationLog{"UserHandler", "getPrekeyNumber"};

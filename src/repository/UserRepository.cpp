@@ -812,6 +812,18 @@ bool UserRepository::checkUsernameAvaliability(const std::string &register_info)
     // 与注册时的小写用户名保持一致；true 表示可用。
     return result.rowCount() == 0;
 }
+std::optional<OwnAvatar> UserRepository::getOwnAvatar(const boost::uuids::uuid& user_id) {
+    const std::string parameters[] = {boost::uuids::to_string(user_id)};
+    ConnectionLease lease{databasePool_};
+    const auto result = lease.connection().execute(R"(
+        SELECT avatar_id, floor(EXTRACT(EPOCH FROM updated_at) * 1000)::bigint
+        FROM app.user_avatars
+        WHERE user_id = $1::uuid
+    )", parameters);
+    if (result.rowCount() == 0) return std::nullopt;
+    return OwnAvatar{parseId(result.value(0, 0)), std::stoll(std::string{result.value(0, 1)})};
+}
+
 std::optional<std::uint64_t> UserRepository::getPrekeyNumber(
     const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
     backend::logging::Scope operationLog{"UserRepository", "getPrekeyNumber"};

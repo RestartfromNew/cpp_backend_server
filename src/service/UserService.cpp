@@ -213,6 +213,10 @@ std::optional<std::string> UserService::getAvatarByID(const boost::uuids::uuid& 
     return repository_.getAvatarById(avatar_id, my_uuid);
 }
 
+std::optional<OwnAvatar> UserService::getOwnAvatar(const boost::uuids::uuid& user_id) {
+    return repository_.getOwnAvatar(user_id);
+}
+
 std::optional<std::uint64_t> UserService::getPrekeyNumber(
     const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
     backend::logging::Scope operationLog{"UserService", "getPrekeyNumber"};

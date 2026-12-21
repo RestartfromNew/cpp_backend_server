@@ -71,6 +71,11 @@ private:
 };
 
 /** @brief 用户、好友请求及设备关系的持久化入口；参数化 SQL，业务结果交 Service，基础设施失败保留异常。 */
+struct OwnAvatar {
+    boost::uuids::uuid avatar_id;
+    std::int64_t updated_at_ms;
+};
+
 class UserRepository {
 public:
     explicit UserRepository(DatabasePool &databasePool);
@@ -98,6 +103,7 @@ public:
     bool checkUsernameAvaliability(const std::string &register_info);
 
     // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
+    std::optional<OwnAvatar> getOwnAvatar(const boost::uuids::uuid& user_id);
     std::optional<std::uint64_t> getPrekeyNumber(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id);
 

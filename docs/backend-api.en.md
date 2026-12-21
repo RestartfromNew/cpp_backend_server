@@ -44,6 +44,7 @@ Let the client calculate `Content-Length`. For ordinary protected routes, use `a
 | Method | Path | Authentication | Current purpose |
 | --- | --- | --- | --- |
 | POST | `/binding_apns_token` | Required | APNs binding persistence and Redis sync; client guidance in section27 |
+| GET | `/own_avatar` | Required | Query the authenticated user's avatar |
 | GET | `/prekey_inventory` | Required | Available prekey inventory for an owned device; section28 |
 | POST | /get_email_verification_code | Not required | Request a registration email code |
 | POST | `/register_by_email` | Not required | Register with email and password |
@@ -3133,3 +3134,7 @@ Check the current local WebRTC media state and respond promptly with the same pr
 - When Pong-triggered detection finds both devices offline, it ends the call and removes the active device index immediately. It logs call_both_devices_offline and asynchronously saves end_reason=timeout. A returning endpoint can query call.callState, which may temporarily return call_state_unavailable before persistence.
 
 Probe and end events require a routable WebSocket. Exercise normal Pong, successful second probe, two expiries, healthy media followed by another probe, loss followed by recovery, both endpoints offline, and an old session expiring after the replacement session registers. Relevant logs include call_media_probe_sent, call_media_probe_timeout, call_reconnect_report, call_reconnect_completed and call_both_devices_offline.
+
+### GET `/own_avatar`
+
+Requires `Authorization: Bearer <access_token>`. Send an empty body. On HTTP 200, `avatar_id` is a UUID and `updated_at` is the avatar update time in Unix milliseconds. Both fields are null if the user has no avatar. On reconnect, compare `avatar_id` with the cached value and use the existing download endpoint if it changed. A request body returns HTTP 400 with `unexpected_request_body`.

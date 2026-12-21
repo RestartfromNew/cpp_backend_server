@@ -44,6 +44,7 @@ X-User-Email: alice@example.com
 | 方法 | 路径 | 认证方式 | 当前用途 |
 | --- | --- | --- | --- |
 | POST | `/binding_apns_token` | 必须 | APNs绑定落库及Redis同步；客户端接入见第27节 |
+| GET | `/own_avatar` | 必须 | 查询当前用户的头像 |
 | GET | `/prekey_inventory` | 必须 | 查询当前用户设备的可用prekey数量，见第28节 |
 | POST | /get_email_verification_code | 不需要 | 申请注册邮箱验证码 |
 | POST | `/register_by_email` | 不需要 | 邮箱密码注册 |
@@ -3446,3 +3447,7 @@ alive只表示内存记录仍可继续，不表示媒体已恢复；普通尚存
 - Pong 超时触发通话检测时，如果双方已都离线，服务端立即结束并清理设备通话索引，异步使用 end_reason=timeout 落库。日志记录 call_both_devices_offline。设备重新上线后用 call.callState 查询，落库前可能暂时返回 call_state_unavailable。客户端仍须有本地结束兜底。
 
 探测报文和结束通知通过当前在线 WebSocket 投递。验证时按 call_id 关联日志，关注 call_media_probe_sent、call_media_probe_timeout、call_reconnect_report、call_reconnect_completed 和 call_both_devices_offline。建议分别测试 Pong 正常、一次超时后第二次回复、两次超时、媒体正常后复查、媒体断开后恢复、双方离线结束，以及旧 Session 超时但新 Session 已注册。
+
+### GET `/own_avatar`
+
+需要 `Authorization: Bearer <access_token>`，请求体留空。HTTP 200 返回 `avatar_id`（UUID）和 `updated_at`（Unix 毫秒）。用户没有头像时两个字段均为 null。设备重新上线后可以比较本地缓存的 `avatar_id`，变化时调用现有头像下载接口。请求携带正文时返回 HTTP 400 和 `unexpected_request_body`。

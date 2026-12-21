@@ -61,6 +61,7 @@ public:
     // 在启动 HTTP 和 WebSocket 工作线程之前配置。
     void setAvatarChangedHandler(AvatarChanged handler);
 
+    std::optional<OwnAvatar> getOwnAvatar(const boost::uuids::uuid& user_id);
     std::optional<std::string> getAvatarByID(const boost::uuids::uuid& avatar_id, const boost::uuids::uuid& my_uuid);
 
 
