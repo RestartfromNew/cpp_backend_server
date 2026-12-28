@@ -983,6 +983,88 @@ Encoded Base64 is limited to87,384 characters; the decoder checks full consumpti
 
 AQID encodes test bytes01 02 03, not an encrypted protocol packet. The server stores opaque decoded BYTEA and cannot verify ratchet correctness or decryptability. Actual E2EE requires the client's real protocol implementation.
 
+#### 18.3.1 Client protocol v1 · Reactions, quoted replies and edits
+
+Send each action as a new ordinary message. Use the same outbox, device sessions, WebSocket route, offline sync and ACK logic. Construct the action before encryption and dispatch it after authenticated decryption. The server stores a new envelope and leaves the original untouched.
+
+**1. Build the plaintext**
+
+Suppose A sent “Meet at two tomorrow” with the target UUID below. B may react or reply. A may edit the original. Serialize exactly one object per action as UTF-8 JSON.
+
+```json
+{
+  "version": 1,
+  "type": "message.emoji_reaction",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+  "content": {"emoji": "👍", "action": "add"}
+}
+```
+
+```json
+{
+  "version": 1,
+  "type": "message.reply_to_message",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+  "content": {"text": "OK, see you tomorrow!"}
+}
+```
+
+```json
+{
+  "version": 1,
+  "type": "message.edit",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+  "content": {"text": "Meet at three tomorrow."}
+}
+```
+
+- Require integer `version` 1, a case-sensitive `type` and an object `content`. This version is independent of the encryption `protocol_version`.
+- Use the original non-nil `message_id` in the same conversation for `target_message_id`. Never use a device-specific `envelope_id`, local row ID or `seq`. Repeated edits target the original. To react to a reply, target the reply's own message ID.
+- Preserve one complete emoji string including modifiers and joined characters. Only `add` and `remove` are valid. To undo, send a new action with the same target and emoji and `"action":"remove"`. Avoid toggles.
+- Require nonblank string `text` containing the reply or full replacement text. Empty text does not delete. Quote an attachment by message ID without uploading it again or copying file keys.
+
+**2. Use the ordinary send function**
+
+1. Generate a fresh non-nil outer `message_id` for each action. Track pending UI changes by that ID and mark or roll back failed previews. Keep the original send record.
+2. Discover devices and prepare sessions as for normal messages. Use one action ID across B1, B2 and A's other device A2. Encrypt separately and send one frame per target. Apply locally on A1 without sending to itself. The server does not fan out. Preserve normal conversation context for self-sync and defer ambiguous targets.
+3. Authenticated-encrypt the UTF-8 bytes and standard-Base64 encode the complete packet. Replace both placeholders below with real values for A1's edit to B1. Never Base64 plaintext directly or expose action fields in the outer frame.
+
+```json
+{
+  "type": "chat.newTextMessage",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+  "recipient_device_id": "6b73d84c-f23f-4932-8b4c-d320913914e3",
+  "message_id": "d11c9c76-88ce-4fed-b085-81720a4cbb17",
+  "protocol_version": "<SESSION_PROTOCOL_VERSION>",
+  "packet_base64": "<BASE64_OF_AUTHENTICATED_PACKET>"
+}
+```
+
+4. Persist each target's protocol version and packet. Handle `newTextMessage.result` as ordinary storage confirmation for that device. On timeout reuse the device pair, ID, version and exact packet. Re-encryption can cause `envelope_conflict`. Treat `duplicate=true` as success without reapplying. A subsequent edit or removal gets a fresh ID.
+
+**3. Share one receive function**
+
+1. Pass `Online_Sync.envelope` and each item of `chat.sync.envelope.result.envelopes[]` to the same function. On startup, reconnect or catch-up use `chat.sync.envelope` as in 18.10. No type-specific fetch is needed.
+2. Check the recipient, deduplicate by `envelope_id` and durably store the envelope and pending ACK. Send `chat.envelopes.ack` with envelope IDs per 18.11 and check `acknowledged_ids`. Storage suffices even when the target is missing. Advance each sender's cursor to the highest saved page `seq`, preserving other cursors. Repeat while `has_more=true`. A live delivery must not skip older pages.
+3. Use normal Base64 decoding, device session selection and authenticated decryption. Never advance the ratchet twice for an already decrypted envelope. On authentication failure neither execute nor display plaintext. Identify the actor from the verified sending device's account, never a body claim.
+4. Deduplicate by conversation, actor and action `message_id`, including local previews. Persist pending actions by target ID and retry when the original arrives. Reject ambiguous, unauthorized or cross-conversation changes. Commit local changes and processed markers together.
+
+**4. Apply the decrypted type**
+
+| Type | Local effect | Timeline |
+|---|---|---|
+| `message.emoji_reaction` | Maintain a set keyed by target, actor account and emoji. Add once or remove only the actor's own reaction. Removing an absent entry does nothing | Refresh the target without a bubble or unread increment |
+| `message.reply_to_message` | Create a text message under the action ID with a linked preview and jump action. If missing, show the reply with “Original unavailable” and fill only the preview later | Use the reply's own `created_at` and normal unread rules |
+| `message.edit` | Require the original author account. Replace only text or reply body, retain quote links, mark edited. Preserve author, attachments and reactions | Keep original ID, `created_at` and position without another bubble or unread increment |
+
+**Compatibility and checks**
+
+- Keep existing text and attachment decoders. Use a distinct structured content branch. If legacy text can contain arbitrary JSON, distinguish actions using the client's content discriminator before encryption. Without a discriminator identical pasted JSON is ambiguous. Agree on framing before enabling actions and never execute based on a `type` key alone. Preserve unsupported or malformed action packets and ignore or show an unsupported placeholder without mutating the target.
+- Historical messages need a stable ID and verified author. Older clients may show raw JSON or fail to decode. If legacy display matters, gate actions on support across relevant devices, otherwise send a plain reply or disable the action. This API has no capability negotiation. Ordinary APNs alerts may still fire for edits and reactions.
+- For successive edits or changes to the same reaction from one sending device, track the last device-pair `seq` per affected item even after removal. Prevent stale replay. Neither cross-pair sequence comparisons nor decryption time provide global ordering. Concurrent edits across devices may diverge in v1.
+- Test B1 online and B2 offline. A's edit should update B1 in place and B2 after sync. Reply, add and remove a reaction from B1, replay the page and verify one reply and no reaction. Deliver an edit before its original and verify the final text. Reject B editing A's message.
+
 ### 18.4 Authorization and ordering
 
 user_id comes from the token; sender_device_id is merely a requested sending identity. The storage transaction checks/locks sender ownership, active devices and accounts, both directional friendship records for different accounts. Different devices of the same account are allowed without friendship rows. Sending to the same device is rejected. The sender must match the current WebSocket session device.
