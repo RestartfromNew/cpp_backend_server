@@ -25,6 +25,8 @@ public:
     // nullopt: device permission denied; empty vector: no matching envelopes.
     std::optional<std::vector<boost::uuids::uuid>> ackEnvelopes(
         const boost::uuids::uuid& user_id, const AckEnvelopeRequest& request);
+    // nullopt 表示拒绝或未找到，空列表表示已撤回，非空列表仅含本次新建的事件。
+    std::optional<std::vector<Envelope>> deleteEnvelope(const boost::uuids::uuid& user_id,const boost::uuids::uuid& sender_device_id,const boost::uuids::uuid &target_message_id);
 private:
     DatabasePool& databasePool_;
 };

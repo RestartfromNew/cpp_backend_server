@@ -19,6 +19,19 @@
 #include "service/ServiceThreadPool.h"
 #include "domain/UploadPermission.h"
 namespace {
+nlohmann::json serializeRevokeEnvelope(const Envelope& envelope) {
+    return {
+        {"envelope_id", boost::uuids::to_string(envelope.envelope_id)},
+        {"message_id", boost::uuids::to_string(envelope.message_id)},
+        {"sender_device_id", boost::uuids::to_string(envelope.sender_device_id)},
+        {"recipient_device_id", boost::uuids::to_string(envelope.recipient_device_id)},
+        {"event_type", "revoke"},
+        {"target_message_id", boost::uuids::to_string(envelope.target_message_id)},
+        {"seq", envelope.seq},
+        {"created_at", envelope.created_at_ms}
+    };
+}
+
 
 nlohmann::json serializeAttachmentIds(const Envelope& envelope) {
     auto ids = nlohmann::json::array();
@@ -195,6 +208,7 @@ const char* avatarErrorCode(AvatarErrorCode error) {
         case AvatarErrorCode::DecoderUnavailable: return "avatar_decoder_unavailable";
         case AvatarErrorCode::StorageFailed: return "avatar_storage_failed";
         case AvatarErrorCode::UserUnavailable: return "avatar_user_unavailable";
+
     }
     return "internal_server_error";
 }
@@ -220,7 +234,8 @@ enum class WebsocketRouter {
     CallSignal,
     CallConnected,
     ReportMediaState,
-    ConfirmCallState
+    ConfirmCallState,
+    DeleteMessage
 };
 WebsocketRouter parseType(const std::string& type) {
     if (type == "call.requestCall")
@@ -251,6 +266,8 @@ WebsocketRouter parseType(const std::string& type) {
         return WebsocketRouter::ReportMediaState;
     if (type == "call.callState")
         return WebsocketRouter::ConfirmCallState;
+    if (type == "chat.deleteMessage")
+        return WebsocketRouter::DeleteMessage;
     return WebsocketRouter::UnKnown;
 }
 WebSocketDispatcher::WebSocketDispatcher(ServiceThreadPool& threadPool, AuthMiddleWare& authMiddleWare, SessionIdentityService& session_identity_service, AvatarUpload avatarUpload, AlertPush alertPush)
@@ -651,6 +668,56 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
             return;
         }
 
+        case WebsocketRouter::DeleteMessage: {
+            Task task = [this, payload = std::move(payload), userId, authResult,
+                         session_user_id, session_device_id, reply]() mutable {
+                if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
+                const auto parsed = parseDeleteMessage(payload, reply);
+                if (!parsed) return;
+                nlohmann::json response{
+                    {"type", "chat.deleteMessage.result"}, {"success", false},
+                    {"request_id", boost::uuids::to_string(parsed->request_id)},
+                    {"target_message_id", boost::uuids::to_string(parsed->target_message_id)}
+                };
+                std::optional<std::vector<Envelope>> events;
+                try {
+                    events = threadPool_.chatService.deleteEnvelope(userId, parsed->device_id, parsed->target_message_id);
+                } catch (const std::exception&) {
+                    response["error"] = {{"code", "internal_server_error"}, {"message", "Unable to revoke message"}};
+                    reply(std::move(response));
+                    return;
+                }
+                if (!events) {
+                    response["error"] = {{"code", "message_unavailable"}, {"message", "Message unavailable"}};
+                    reply(std::move(response));
+                    return;
+                }
+                // 事务已经提交。单个设备推送失败不影响其他设备，离线时通过同步补拉。
+                for (const auto& envelope : *events) {
+                    try {
+                        reply(nlohmann::json{
+                            {"type", "Online_Sync"}, {"success", true}, {"duplicate", false},
+                            {"recipientDeviceId", boost::uuids::to_string(envelope.recipient_device_id)},
+                            {"seq", envelope.seq}, {"created_at", envelope.created_at_ms},
+                            {"envelope", serializeRevokeEnvelope(envelope)}
+                        });
+                    } catch (const std::exception&) {
+                        backend::logging::Logger::write(backend::logging::Level::Warn,
+                            "dispatcher", "revoke_push_failed", {{"seq", envelope.seq}});
+                    }
+                }
+                response["success"] = true;
+                response["duplicate"] = events->empty();
+                reply(std::move(response));
+            };
+            try {
+                threadPool_.receiveTask(std::move(task));
+            } catch (const std::exception&) {
+                reply(nlohmann::json{{"type", "chat.deleteMessage.result"}, {"success", false},
+                    {"error", {{"code", "server_busy"}, {"message", "Service task was not queued"}}}});
+            }
+            return;
+        }
         case WebsocketRouter::NewTextMessage: {
             Task task=[this,payload=std::move(payload),header=std::move(header),userId,
                 authResult,session_user_id,session_device_id,reply]()mutable {
@@ -840,6 +907,10 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                     } else {
                         auto envelopes = nlohmann::json::array();
                         for (const auto& envelope : page->envelopes) {
+                            if (envelope.event_type == "revoke") {
+                                envelopes.push_back(serializeRevokeEnvelope(envelope));
+                                continue;
+                            }
                             envelopes.push_back({
                                 {"envelope_id", boost::uuids::to_string(envelope.envelope_id)},
                                 {"message_id", boost::uuids::to_string(envelope.message_id)},
@@ -1214,6 +1285,26 @@ std::optional<ParsedCallRequest> WebSocketDispatcher::parseCallRequest(
     }
 }
 
+std::optional<ParsedDeleteMessage> WebSocketDispatcher::parseDeleteMessage(
+    const nlohmann::json& payload, const Reply& reply) const {
+    ParsedDeleteMessage parsed{};
+    try {
+        if (!payload.is_object()) throw std::invalid_argument("Payload must be a JSON object");
+        parsed.request_id = requireUuid(payload, "request_id");
+        parsed.device_id = requireUuid(payload, "device_id");
+        parsed.target_message_id = requireUuid(payload, "target_message_id");
+        if (parsed.request_id.is_nil() || parsed.device_id.is_nil() || parsed.target_message_id.is_nil())
+            throw std::invalid_argument("Delete message identifiers must be non-nil UUIDs");
+        return parsed;
+    } catch (const std::invalid_argument& error) {
+        nlohmann::json response{{"type", "chat.deleteMessage.result"}, {"success", false},
+            {"error", {{"code", "invalid_request"}, {"message", error.what()}}}};
+        if (!parsed.request_id.is_nil()) response["request_id"] = boost::uuids::to_string(parsed.request_id);
+        reply(std::move(response));
+        return std::nullopt;
+    }
+}
+
 std::optional<ParsedNewMessage>WebSocketDispatcher::parseNewMessage(const nlohmann::json& payload,const Reply& reply) const {
     try {
         if (!payload.is_object()) {
@@ -1464,6 +1555,9 @@ bool WebSocketDispatcher::validateSessionRequest(
     } else if (type == "call.answerCall") {
         deviceField = "receiver_device_id";
         responseType = "call.answerCall.result";
+    } else if (type == "chat.deleteMessage") {
+        deviceField = "device_id";
+        responseType = "chat.deleteMessage.result";
     } else if (type == "chat.newTextMessage") {
         deviceField = "sender_device_id";
         responseType = "newTextMessage.result";

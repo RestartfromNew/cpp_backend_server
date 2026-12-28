@@ -905,7 +905,7 @@ Each application JSON still requires authorization or Authorization with Bearer 
 | Start of a recognized route Task | validateSessionRequest checks Session device ownership/state and request-device binding | ServiceThreadPool business thread; device verification still queries the database |
 | Business transaction | Operation-specific permissions and data constraints for store/sync/ACK | Service / Repository; these checks remain in place |
 
-All four recognized routes, including chat.newTextMessage_Test, check Session identity inside their Task. Sending binds sender_device_id; sync and ACK bind device_id. An A1 connection cannot operate as A2. The test route has no request-device comparison but still verifies the Session device. An unknown string type still produces no Task or reply.
+Chat routes, including chat.newTextMessage_Test, check Session identity inside their Task. Sending binds sender_device_id; revocation, sync and ACK bind device_id. An A1 connection cannot operate as A2. The test route has no request-device comparison but still verifies the Session device. An unknown string type still produces no Task or reply.
 
 This moves execution of per-message device checks; it does not reduce their database-query count or introduce Redis/device-state caching. Handshake queries still execute on the Worker. JWT verification happens before enqueueing; Task uses the captured AuthResult without repeating JWT expiry validation. There is no timer that closes a connection solely because its token expires; subsequent business messages still require a valid token.
 
@@ -1065,13 +1065,141 @@ Suppose A sent “Meet at two tomorrow” with the target UUID below. B may reac
 - For successive edits or changes to the same reaction from one sending device, track the last device-pair `seq` per affected item even after removal. Prevent stale replay. Neither cross-pair sequence comparisons nor decryption time provide global ordering. Concurrent edits across devices may diverge in v1.
 - Test B1 online and B2 offline. A's edit should update B1 in place and B2 after sync. Reply, add and remove a reaction from B1, replay the page and verify one reply and no reaction. Deliver an edit before its original and verify the final text. Reject B editing A's message.
 
+#### 18.3.2 Revoke a sent message · chat.deleteMessage
+
+**Update the receive model first.** Live and paginated envelopes may omit ciphertext. Inspect `event_type` before requiring `packet_base64`. Legacy decoders may fail the entire page. Deploy compatible readers before enabling the action.
+
+**1. Send a request**
+
+Offer “Delete for everyone” on the author's own messages. Do not call this route for local hiding. Wait for at least one committed delivery and stop pending sends and retries for this message. Send one top-level frame over the authenticated WebSocket, without a payload wrapper, per-device loop or chat encryption.
+
+```json
+{
+  "type": "chat.deleteMessage",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e"
+}
+```
+
+- Use three non-nil UUIDs. Persist the generated `request_id` with the pending action. Use the current session's `device_id`, which may be another active device of the author.
+- Use the bubble's original logical `message_id` as `target_message_id` even after editing. To revoke a reply, use the reply's own ID. Never substitute an edit ID, quoted target, envelope ID or sequence.
+- Matching covers all original envelopes by author account and target ID without a conversation filter. Generate a fresh UUID per logical message and share only across its device copies and retries. There is no current time limit. Omit recipients, ciphertext and attachment lists.
+
+**2. Handle the sender result**
+
+```json
+{
+  "type": "chat.deleteMessage.result",
+  "success": true,
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+  "duplicate": false
+}
+```
+
+Mark the action pending. Match by type, request and target instead of frame order. On success perform step 5 locally without waiting for a push. Never ACK a result frame. Commit confirms persistence, not erasure on every device.
+
+- `duplicate=true` is also success. The server checks existing revokes by account and target, without another push. The request ID correlates replies. After timeout or disconnect retry the pending request with the same IDs. Never restore text already revoked by a push.
+- On failure read `error.code`. Do not treat `message_unavailable` (missing or unauthorized) as success. For `invalid_request` check fields, for `session_device_mismatch` check session ownership. Retry `server_busy` or `internal_server_error` with bounded backoff. An error does not prove rollback.
+- Early failures may omit either ID. Authentication errors may use top-level `type=error`. Serialize revoke requests per connection, refresh expired credentials as usual and never change unrelated bubbles on uncorrelated errors.
+
+**3. Live delivery**
+
+```json
+{
+  "type": "Online_Sync",
+  "success": true,
+  "duplicate": false,
+  "recipientDeviceId": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "seq": 14,
+  "created_at": 1797463030000,
+  "envelope": {
+    "envelope_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01",
+    "message_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+    "recipient_device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+    "event_type": "revoke",
+    "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+    "seq": 14,
+    "created_at": 1797463030000
+  }
+}
+```
+
+The Worker routes by recipient device. Events follow original delivery paths and also reach the originating device for cross-device revocation. No broadcast to newly registered devices or ordinary APNs alert is triggered. The requester may receive an event as well. Pass `Online_Sync.envelope` to step 5 regardless of order. Recover missed events through sync.
+
+**4. Offline catch-up and pagination**
+
+Use 18.10 at startup, reconnect and catch-up. Start with `cursors: []`, then include all persisted sender cursors. Here the last cursor is 12. The deleted original at 13 leaves a valid gap before 14.
+
+```json
+{
+  "type": "chat.sync.envelope",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "cursors": [
+    {
+      "peer_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+      "after_seq": 12
+    }
+  ]
+}
+```
+
+```json
+{
+  "type": "chat.sync.envelope.result",
+  "success": true,
+  "device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "count": 1,
+  "has_more": false,
+  "envelopes": [
+    {
+      "envelope_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01",
+      "message_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+      "recipient_device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+      "event_type": "revoke",
+      "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+      "seq": 14,
+      "created_at": 1797463030000
+    }
+  ]
+}
+```
+
+Pass every item in `envelopes[]` to the same handler. After durable page and pending-action storage, advance each sender's cursor to its largest saved page sequence, preserving other senders. Repeat while `has_more=true`. Do not wait for gaps or advance past unseen history using live deliveries, send results or ACKs.
+
+**5. Shared receive and local processing**
+
+1. Check recipient and deduplicate by `envelope_id`. Missing, null or `message` event types follow ordinary decryption. Only a server envelope marked `revoke` triggers this action. Preserve unknown events without deletion. Never interpret JSON pasted into chat as a server event.
+2. Revoke envelopes omit `packet_base64`, `protocol_version` and `attachment_ids`. Skip decryption and ratchet advancement. Do not append bubbles or increment unread counts. The event's `message_id` identifies the revoke. Clear the original identified by `target_message_id`. The sender device is the route origin and may differ from the requesting device.
+3. Scope matching by current account and verified original author using trusted device ownership. If the target or ownership is unknown, persist a pending tombstone and suppress matching content once verified. Never delete globally by UUID. The event timestamp cannot recover the original bubble position.
+4. Atomically store the tombstone, processed marker and pending ACK. Clear body, edits, reactions, search and list previews. Preserve independent replies with a revoked quote placeholder. Keep the original position and timestamp if known. Recheck tombstones before saving asynchronous decryption results. Late edits, duplicate events and repeated results must not restore content.
+5. After durable storage ACK the **revoke envelope ID** per 18.11, even on redelivery. Check `acknowledged_ids`. Once a corresponding revoke is confirmed, retire the original deleted envelope's pending ACK if that ID no longer returns.
+
+```json
+{
+  "type": "chat.envelopes.ack",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "envelope_ids": [
+    "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01"
+  ]
+}
+```
+
+**Acceptance and limits**. Send from A1 with B1 online and B2 offline. Revoke from A2. Check local removal on A2, live updates on A1 and B1, and a durable tombstone and ACK on B2 even without the original. A retry should succeed without another push. Send a subsequent ordinary message to verify decryption across the skipped packet. Only original envelopes matching the target ID are deleted. Separate encrypted edits, quote copies and attachment files remain. Filter replay using tombstones. Erasure from old clients or exported copies is not guaranteed.
+
 ### 18.4 Authorization and ordering
 
 user_id comes from the token; sender_device_id is merely a requested sending identity. The storage transaction checks/locks sender ownership, active devices and accounts, both directional friendship records for different accounts. Different devices of the same account are allowed without friendship rows. Sending to the same device is rejected. The sender must match the current WebSocket session device.
 
 A canonical unordered device-pair transaction advisory lock protects MAX(seq)+1 allocation. A1→B1 and B1→A1 share a sequence; other pairs have independent sequences starting at1. seq is an integer, not a timestamp, cryptographic counter or global synchronization watermark.
 
-Success is returned after commit, without pushing to Bob; Bob may be offline. Review the schema in [prepare-envelope-message-storage.sql](prepare-envelope-message-storage.sql). message_id must no longer reference app.message(id); an old FK can produce23503 mapped to internal_server_error. This documentation update does not execute migrations.
+Success is returned after commit, even if Bob is offline. See 18.13 for live delivery. Review the schema in [prepare-envelope-message-storage.sql](prepare-envelope-message-storage.sql). message_id must no longer reference app.message(id); an old FK can produce23503 mapped to internal_server_error. This documentation update does not execute migrations.
 
 ### 18.5 Successful storage and retry
 
@@ -1326,12 +1454,12 @@ The push includes created_at and excludes tokens, private keys and plaintext. Th
 | chat.envelopes.ack.result | Clear only pending IDs present in acknowledged_ids |
 | error | Handle common authentication/format errors by error.code |
 
-Pushes may arrive between a request and its response. Never assume the next received JSON is the response to the last request. Dispatch by type first. There is no request_id; keep same-type requests ordered so failures can be correlated.
+Pushes may arrive between a request and its response. Never assume the next received JSON is the response to the last request. Dispatch by type first. Sync and ACK omit request_id. Keep same-type requests ordered so failures can be correlated.
 
 #### Store, deduplicate, decrypt and acknowledge
 
 1. Validate the target device and fields; look up envelope_id locally.
-2. Decode packet_base64 into raw bytes. Use the same processing path for synchronized and pushed envelopes.
+2. Check event_type first. For revoke follow 18.3.2 and skip ciphertext decoding and decryption. For ordinary messages decode packet_base64 into raw bytes. Use the same processing path for synchronized and pushed envelopes.
 3. Durably save the complete envelope and pending ACK in a local transaction. Do not display or ratchet-decrypt duplicates twice; duplicates may be acknowledged again.
 4. Use sender_device_id and protocol rules to select/create the client session and decrypt. The server does not establish the client cryptographic session. Follow the protocol library's out-of-order rules.
 5. After durable storage, ACK immediately or batch1–100 envelopes. Receipt ACK need not wait for decryption. Network receipt or in-memory storage alone is insufficient.

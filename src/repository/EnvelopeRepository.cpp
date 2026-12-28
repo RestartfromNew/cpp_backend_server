@@ -10,8 +10,41 @@
 #include <system_error>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <utility>
 #include <algorithm>
 namespace {
+// 同一账号的同一逻辑消息可能投递给多个设备。先锁消息，再锁设备对。
+void lockMessage(ConnectionLease& lease, const std::string& userId, const std::string& messageId) {
+    const std::string parameters[] = {userId, messageId};
+    auto lock = lease.connection().execute(R"(
+        SELECT pg_advisory_xact_lock(hashtextextended(
+            'envelope-message-v1:' || $1::uuid::text || ':' || $2::uuid::text, 0))
+    )", parameters);
+}
+
+bool wasRevoked(ConnectionLease& lease, const std::string& userId, const std::string& messageId) {
+    const std::string parameters[] = {userId, messageId};
+    auto result = lease.connection().execute(R"(
+        SELECT 1 FROM app.message_envelopes e
+        JOIN app.user_devices d ON d.device_id = e.sender_device_id
+        WHERE d.user_id = $1::uuid AND e.target_message_id = $2::uuid
+          AND e.event_type = 'revoke'
+        LIMIT 1
+    )", parameters);
+    return result.rowCount() != 0;
+}
+
+void lockDevicePair(ConnectionLease& lease, const std::string& senderId, const std::string& recipientId) {
+    // Same canonical device pair, including reversed direction, uses one lock.
+    // Hash collisions merely serialize unrelated pairs; constraints remain authoritative.
+    const std::string pairParameters[] = {senderId, recipientId};
+    auto pairLock = lease.connection().execute(R"(
+        SELECT pg_advisory_xact_lock(hashtextextended(
+            'envelope-pair-v1:' || LEAST($1::uuid, $2::uuid)::text || ':' ||
+            GREATEST($1::uuid, $2::uuid)::text, 0))
+    )", pairParameters);
+}
+
 std::int64_t parseCreatedAt(std::string_view text) {
     std::int64_t milliseconds = 0;
     const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), milliseconds);
@@ -72,14 +105,8 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
     return lease.connection().withTransaction([&]() -> NewMessageResult {
         // 同一设备对的序号、幂等判定与 INSERT 必须共享事务锁；提交前不得发送在线通知。
         auto isolation = lease.connection().execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-        // Same canonical device pair, including reversed direction, uses one lock.
-        // Hash collisions merely serialize unrelated pairs; constraints remain authoritative.
-        const std::string pairParameters[] = {senderId, recipientId};
-        auto pairLock = lease.connection().execute(R"(
-            SELECT pg_advisory_xact_lock(hashtextextended(
-                'envelope-pair-v1:' || LEAST($1::uuid, $2::uuid)::text || ':' ||
-                GREATEST($1::uuid, $2::uuid)::text, 0))
-        )", pairParameters);
+        lockMessage(lease, userId, messageId);
+        lockDevicePair(lease, senderId, recipientId);
         const std::string deviceParameters[] = {userId, senderId, recipientId};
         // Row locks hold account/device authorization valid until commit.
         auto devices = lease.connection().execute(R"(
@@ -115,11 +142,13 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
                OR (fr.user_id = $2::uuid AND fr.friend_id = $1::uuid)
             ORDER BY fr.user_id, fr.friend_id
             FOR SHARE OF fr
-            )", friendshipParameters);
+            )",  friendshipParameters);
             if (friendships.rowCount() != 2) {
                 return {NewMessageStatus::PermissionDenied};
             }
         }
+        // 撤回后即使原信封已删除，也不能让旧发送任务重新写入。
+        if (wasRevoked(lease, userId, messageId)) return {NewMessageStatus::Conflict};
         const std::string lookupParameters[] = {senderId, recipientId, messageId};
         auto existing = lease.connection().execute(R"(
             SELECT envelope_id, seq, protocol_version, encode(packet, 'hex'),
@@ -159,7 +188,7 @@ NewMessageResult EnvelopeRepository::saveNewMessage(
             WHERE LEAST(sender_device_id, recipient_device_id) = LEAST($1::uuid, $2::uuid)
               AND GREATEST(sender_device_id, recipient_device_id) = GREATEST($1::uuid, $2::uuid)
             RETURNING envelope_id, seq, floor(EXTRACT(EPOCH FROM created_at) * 1000)::bigint
-        )", insertParameters);
+        )",  insertParameters);
         if (inserted.rowCount() != 1) {
             throw std::runtime_error("Insert returned unexpected row count");
         }
@@ -222,7 +251,8 @@ std::optional<EnvelopePage> EnvelopeRepository::syncEnvelopeRecord(
             SELECT env.envelope_id, env.message_id, env.sender_device_id,
                    env.recipient_device_id, env.protocol_version,
                    encode(env.packet, 'hex') AS packet_hex, env.seq,
-                   floor(EXTRACT(EPOCH FROM env.created_at) * 1000)::bigint
+                   floor(EXTRACT(EPOCH FROM env.created_at) * 1000)::bigint,
+                   COALESCE(env.event_type, 'message'), env.target_message_id
             FROM app.message_envelopes AS env
             LEFT JOIN client_cursors AS cursor
                 ON cursor.peer_device_id = env.sender_device_id
@@ -241,7 +271,9 @@ std::optional<EnvelopePage> EnvelopeRepository::syncEnvelopeRecord(
                 page.has_more = true;
                 break;
             }
-            auto packet = decodePacketHex(result.value(row, 5));
+            const bool revoke = result.value(row, 8) == "revoke";
+            std::vector<std::uint8_t> packet;
+            if (!revoke) packet = decodePacketHex(result.value(row, 5));
             const std::size_t estimatedRecordBytes = 4 * ((packet.size() + 2) / 3) + 2048;
             if (estimatedRecordBytes > pageWireBudget - estimatedWireBytes) {
                 page.has_more = true;
@@ -253,11 +285,15 @@ std::optional<EnvelopePage> EnvelopeRepository::syncEnvelopeRecord(
                 .message_id = boost::uuids::string_generator{}(std::string{result.value(row, 1)}),
                 .sender_device_id = boost::uuids::string_generator{}(std::string{result.value(row, 2)}),
                 .recipient_device_id = boost::uuids::string_generator{}(std::string{result.value(row, 3)}),
-                .protocol_version = std::string{result.value(row, 4)},
+                .protocol_version = revoke ? std::string{} : std::string{result.value(row, 4)},
                 .packet = std::move(packet),
                 .seq = parseSeq(result.value(row, 6)),
                 .created_at_ms = parseCreatedAt(result.value(row, 7)),
-                .attachment_ids = std::move(attachmentIds)
+                .attachment_ids = std::move(attachmentIds),
+                .event_type = revoke ? "revoke" : "message",
+                .target_message_id = revoke
+                    ? boost::uuids::string_generator{}(std::string{result.value(row, 9)})
+                    : boost::uuids::uuid{}
             });
             estimatedWireBytes += estimatedRecordBytes;
         }
@@ -309,4 +345,93 @@ std::optional<std::vector<boost::uuids::uuid>> EnvelopeRepository::ackEnvelopes(
             acknowledged.push_back(boost::uuids::string_generator{}(std::string{result.value(row, 0)}));
         return acknowledged;
     }); // Reply only after commit; retries preserve the original received_at.
+}
+
+std::optional<std::vector<Envelope>> EnvelopeRepository::deleteEnvelope(const boost::uuids::uuid& user_id,
+    const boost::uuids::uuid& sender_device_id, const boost::uuids::uuid& target_message_id) {
+    backend::logging::Scope operationLog{"EnvelopeRepository", "deleteEnvelope"};
+    if (user_id.is_nil() || sender_device_id.is_nil() || target_message_id.is_nil()) return std::nullopt;
+    const auto userId = boost::uuids::to_string(user_id);
+    const auto senderId = boost::uuids::to_string(sender_device_id);
+    const auto targetId = boost::uuids::to_string(target_message_id);
+    ConnectionLease lease(databasePool_);
+    return lease.connection().withTransaction([&]() -> std::optional<std::vector<Envelope>> {
+        auto isolation = lease.connection().execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+        lockMessage(lease, userId, targetId);
+        const std::string deviceParams[] = {userId, senderId};
+        auto device = lease.connection().execute(R"(
+            SELECT 1 FROM app.user_devices d JOIN app.users u ON u.id = d.user_id
+            WHERE d.user_id = $1::uuid AND d.device_id = $2::uuid
+              AND d.status = 'active' AND u.is_active
+            FOR SHARE OF d, u
+        )", deviceParams);
+        if (device.rowCount() == 0) return std::nullopt;
+        if (wasRevoked(lease, userId, targetId)) return std::vector<Envelope>{};
+
+        // 只允许撤回本账号发出的普通消息，跨设备撤回时也通知原发送设备。
+        const std::string params[] = {userId, targetId};
+        auto originals = lease.connection().execute(R"(
+            SELECT e.sender_device_id, e.recipient_device_id
+            FROM app.message_envelopes e
+            JOIN app.user_devices d ON d.device_id = e.sender_device_id
+            WHERE d.user_id = $1::uuid AND e.message_id = $2::uuid
+              AND COALESCE(e.event_type, 'message') = 'message'
+            ORDER BY e.envelope_id
+            FOR UPDATE OF e
+        )", params);
+        if (originals.rowCount() == 0) return std::nullopt;
+        // 沿原设备对追加事件，避免跨设备撤回后原设备对的 MAX(seq) 回退。
+        std::set<std::pair<std::string, std::string>> routes;
+        std::set<std::pair<std::string, std::string>> pairs;
+        for (std::size_t i = 0; i < originals.rowCount(); ++i) {
+            const std::string origin{originals.value(i, 0)};
+            const std::string recipient{originals.value(i, 1)};
+            routes.emplace(origin, recipient);
+            if (origin != senderId) routes.emplace(senderId, origin);
+        }
+        // 按统一顺序锁设备对，避免两个跨设备撤回反向取锁。
+        for (const auto& [from, to] : routes) pairs.emplace(std::minmax(from, to));
+        for (const auto& [first, second] : pairs) lockDevicePair(lease, first, second);
+
+        // 同一撤回事件共享 message_id，每条投递路径单独生成 envelope_id 和 seq。
+        auto event = lease.connection().execute("SELECT gen_random_uuid()");
+        const std::string eventId{event.value(0, 0)};
+        std::vector<Envelope> events;
+        events.reserve(routes.size());
+        for (const auto& [from, to] : routes) {
+            const std::string eventParams[] = {from, to, eventId, targetId};
+            auto inserted = lease.connection().execute(R"(
+                INSERT INTO app.message_envelopes (
+                    sender_device_id, recipient_device_id, message_id, target_message_id,
+                    event_type, protocol_version, packet, seq
+                )
+                SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid,
+                       'revoke', NULL, NULL, COALESCE(MAX(seq), 0) + 1
+                FROM app.message_envelopes
+                WHERE LEAST(sender_device_id, recipient_device_id) = LEAST($1::uuid, $2::uuid)
+                  AND GREATEST(sender_device_id, recipient_device_id) = GREATEST($1::uuid, $2::uuid)
+                RETURNING envelope_id, seq, floor(EXTRACT(EPOCH FROM created_at) * 1000)::bigint
+            )", eventParams);
+            if (inserted.rowCount() != 1) throw std::runtime_error("Missing revoke envelope");
+            auto& envelope = events.emplace_back();
+            envelope.envelope_id = boost::uuids::string_generator{}(std::string{inserted.value(0, 0)});
+            envelope.message_id = boost::uuids::string_generator{}(eventId);
+            envelope.sender_device_id = boost::uuids::string_generator{}(from);
+            envelope.recipient_device_id = boost::uuids::string_generator{}(to);
+            envelope.seq = parseSeq(inserted.value(0, 1));
+            envelope.created_at_ms = parseCreatedAt(inserted.value(0, 2));
+            envelope.event_type = "revoke";
+            envelope.target_message_id = target_message_id;
+        }
+
+        auto removed = lease.connection().execute(R"(
+            DELETE FROM app.message_envelopes e USING app.user_devices d
+            WHERE d.device_id = e.sender_device_id AND d.user_id = $1::uuid
+              AND e.message_id = $2::uuid AND COALESCE(e.event_type, 'message') = 'message'
+            RETURNING e.envelope_id
+        )", params);
+        if (removed.rowCount() != originals.rowCount())
+            throw std::runtime_error("Unexpected number of deleted envelopes");
+        return events;
+    });
 }

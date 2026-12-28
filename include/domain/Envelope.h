@@ -19,6 +19,8 @@ struct Envelope {
     std::int64_t seq;
     std::int64_t created_at_ms{}; // 数据库创建时间，Unix 毫秒。
     std::vector<boost::uuids::uuid> attachment_ids;
+    std::string event_type = "message";
+    boost::uuids::uuid target_message_id{}; // 仅 revoke 使用。
 
 };
 /** @brief 同步分页结果；空列表是合法成功，has_more 指示继续按游标拉取，不能当作身份拒绝。 */

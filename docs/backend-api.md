@@ -1017,7 +1017,7 @@ HttpSession 检测 Upgrade:websocket 后转交 Worker，不通过 HTTP Router �
 | 已识别路由的 Task 开始 | validateSessionRequest 验证 Session 设备归属/状态，并检查请求设备等于 Session 设备 | ServiceThreadPool 的业务线程；设备验证仍查库 |
 | 业务数据库事务 | 存储、同步、ACK 各自的权限和数据约束 | Service / Repository；没有因前面的检查而移除 |
 
-四个已识别路由（含 chat.newTextMessage_Test）均在 Task 内进行设备身份检查。发送使用 sender_device_id；同步和 ACK 使用 device_id。不能通过 A1 的连接操作 A2。测试路由没有请求设备字段比对，但仍验证 Session 设备。未知字符串 type 仍不排任务、不回复。
+聊天相关路由（含 chat.newTextMessage_Test）均在 Task 内进行设备身份检查。发送使用 sender_device_id；撤回、同步和 ACK 使用 device_id。不能通过 A1 的连接操作 A2。测试路由没有请求设备字段比对，但仍验证 Session 设备。未知字符串 type 仍不排任务、不回复。
 
 本次只移动了报文设备验证的执行位置，没有减少每条业务消息的设备查库次数，也没有引入 Redis 或设备状态缓存。握手查库仍在 Worker；不能据此认为网络线程的全部数据库操作都已移除。JWT 在入队前验证，Task 使用捕获的 AuthResult，不再次验证 JWT 时间；当前没有基于 Token 到期时间主动关闭已建连接的定时器，下一条报文仍需有效 Token。
 
@@ -1177,13 +1177,141 @@ AQID是测试字节01 02 03，不是有效加密包。服务器将Base64解码�
 - 同一发送设备对同一目标的连续编辑或同一表情变更，按该设备对的 `seq` 防止旧操作覆盖新操作，移除后也保留最后序号。跨设备的 `seq` 不可比较，解密时间也不能用于排序。v1 不保证多端并发编辑的最终顺序一致。
 - 联调时让 B1 在线、B2 离线。A 编辑后 B1 应原位更新，B2 上线补拉后得到相同正文。让 B1 回复并添加、撤销表情，再重复拉取同一页，应只有一条回复、无残留反应。模拟先收到编辑再收到原文，验证恢复后仍显示编辑结果。B 尝试编辑 A 的消息必须被忽略。
 
+#### 18.3.2 撤回已发送的消息 · chat.deleteMessage
+
+**接入前先改收信模型。** 在线推送和同步分页都可能包含没有密文的撤回信封。先读 `event_type`，再决定是否要求 `packet_base64`。旧客户端若强制解码所有密文，可能整页同步失败。建议先发布兼容读取的客户端，再开放撤回入口。
+
+**1. 发起撤回**
+
+用户长按自己发出的消息，选“为所有人撤回”。仅在本机隐藏消息时不要调用此接口。原消息至少应有一个已提交的投递记录；先停止该消息其余待发和重试任务。对原消息只发一次请求，不按设备循环。使用当前已认证的 WebSocket，字段平铺在顶层，无 `payload`，不经过聊天加密函数。
+
+```json
+{
+  "type": "chat.deleteMessage",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e"
+}
+```
+
+- 三个 ID 都是非零 UUID。`device_id` 是当前会话设备，可由同账号另一台有效设备撤回。`request_id` 由客户端生成并随待处理请求持久化。
+- `target_message_id` 是聊天气泡原始的逻辑 `message_id`。编辑后仍用原 ID；撤回一条引用回复用回复自身 ID。不要传编辑操作 ID、被引用消息 ID、`envelope_id` 或 `seq`。
+- 服务端按原作者账号和目标 ID 匹配所有原信封，不按会话进一步筛选。每条逻辑消息应生成全新 UUID，仅同一条消息的多设备副本和重试共用。当前无撤回时限。无需传收件人、密文或附件列表。
+
+**2. 请求设备处理回执**
+
+```json
+{
+  "type": "chat.deleteMessage.result",
+  "success": true,
+  "request_id": "11111111-1111-4111-8111-111111111111",
+  "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+  "duplicate": false
+}
+```
+
+点击后标记“撤回中”。按 `type`、`request_id` 和目标匹配回执，不能假设下一帧就是结果。成功即在本机执行第 5 步，不等自己的推送，不对结果帧发 ACK。服务端事务已提交，只表示撤回事件已保存，不能据此显示所有设备已清除。
+
+- `duplicate=true` 也算成功。服务端按账号和目标检查已有撤回事件，不重新推送。`request_id` 仅用于关联。断线或超时保留待处理状态，重连后沿用原请求 ID 和目标重试；如果推送已生效，不要恢复正文。
+- `success=false` 读取 `error.code`。`message_unavailable` 表示目标不存在或无权撤回，不自动当作成功。`invalid_request` 检查字段，`session_device_mismatch` 检查当前连接绑定的设备。`server_busy` 或 `internal_server_error` 可有限退避重试，不能据此断定数据库一定回滚。
+- 早期失败可能缺少请求或目标 ID，鉴权错误也可能是顶层 `type=error`。建议同连接串行撤回。令牌过期按既有流程刷新，无法关联的错误不要修改其他气泡。
+
+**3. 在线接收**
+
+```json
+{
+  "type": "Online_Sync",
+  "success": true,
+  "duplicate": false,
+  "recipientDeviceId": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "seq": 14,
+  "created_at": 1797463030000,
+  "envelope": {
+    "envelope_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01",
+    "message_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+    "recipient_device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+    "event_type": "revoke",
+    "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+    "seq": 14,
+    "created_at": 1797463030000
+  }
+}
+```
+
+Worker 按信封收件设备转发。只向原投递路径追加事件，跨设备撤回时还会通知原发送设备。不会遍历双方所有新设备，也不触发普通 APNs 提醒。请求端也可能收到事件，顺序不保证。取 `Online_Sync.envelope` 进入第 5 步。离线或错过推送由同步补齐。
+
+**4. 离线、重连和分页补拉**
+
+启动、重新上线或需要补齐历史时按 18.10 拉取。首次传 `cursors: []`，之后携带所有已保存的发送设备游标。示例中上次同步到 12，原消息 13 已被删除，直接收到 14 是正常的。
+
+```json
+{
+  "type": "chat.sync.envelope",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "cursors": [
+    {
+      "peer_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+      "after_seq": 12
+    }
+  ]
+}
+```
+
+```json
+{
+  "type": "chat.sync.envelope.result",
+  "success": true,
+  "device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "count": 1,
+  "has_more": false,
+  "envelopes": [
+    {
+      "envelope_id": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01",
+      "message_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      "sender_device_id": "f7ab7d41-9955-4a73-922d-7b7a80ebdac4",
+      "recipient_device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+      "event_type": "revoke",
+      "target_message_id": "4ffded1c-d415-4adb-a888-703116dc192e",
+      "seq": 14,
+      "created_at": 1797463030000
+    }
+  ]
+}
+```
+
+逐条把 `envelopes[]` 交给同一收信函数。可靠保存整页及待处理操作后，按各 `sender_device_id` 推进到该页已保存的最大 `seq`，保留其他游标。`has_more=true` 时继续拉取。不要等待缺号，也不要用单条在线推送、发送回执或 ACK 跳过未拉取的历史。
+
+**5. 共用收信与本地处理**
+
+1. 校验收件设备，按 `envelope_id` 去重。缺省、空值或 `message` 走普通密文路径；仅服务器信封层的 `revoke` 进入撤回逻辑。未知类型保留待处理，不执行删除。用户发送的聊天正文即使形似撤回 JSON 也不能触发删除。
+2. 撤回信封省略 `packet_base64`、`protocol_version` 和 `attachment_ids`。不解密、不推进棘轮、不生成新气泡或未读。事件的 `message_id` 标识本次撤回，真正要清除的是 `target_message_id`。`sender_device_id` 是投递路径的起点，未必是点击撤回的设备。
+3. 结合当前账号、可信发送设备归属和原消息作者定位目标，禁止跨作者误删。如原消息缺失或归属未确定，持久化待匹配墓碑，等原文到达且身份匹配后再抑制展示。不要按陌生 UUID 全局删除。事件没有原消息时间，不能用事件时间伪造原气泡位置。
+4. 在本地事务中保存墓碑、已处理标记和待 ACK 项。清除原文、编辑版本、反应、搜索索引和列表预览；保留独立回复，引用摘要改为“原消息已撤回”。已有气泡保留原时间和位置。重复回执、重复推送或迟到的编辑不得恢复正文。完成异步解密准备写入时再次检查墓碑。
+5. 落盘后按 18.11 确认**撤回信封自己的 envelope_id**。重复收到也可再次确认。校对 `acknowledged_ids`。若旧原信封已物理删除，其 ID 可能不再返回，确认对应撤回后清理该旧待确认项，不要无限重试。
+
+```json
+{
+  "type": "chat.envelopes.ack",
+  "authorization": "Bearer ACCESS_TOKEN",
+  "device_id": "947b5e0c-4a11-56d9-8eb0-d16f22edfe24",
+  "envelope_ids": [
+    "eeeeeeee-eeee-4eee-8eee-eeeeeeeeee01"
+  ]
+}
+```
+
+**联调与边界**：A1 发送，B1 在线、B2 离线，A2 发起撤回。验证 A2 通过回执清除，A1、B1 在线更新，B2 补拉后即使没有原文也能保存墓碑并 ACK。重复请求应成功且不再推送。再发送一条普通消息，验证跳过已删除密文后仍可正常解密。服务端只删除目标 ID 的原始信封；独立编辑密文、引用副本和附件文件不会随之物理删除。客户端应按墓碑过滤历史重放，无法保证旧客户端或已导出的副本被清除。
+
 ### 18.4 保存权限与序号
 
 服务端从Token获得user_id；客户端sender_device_id只是申请使用的设备，不是可信身份。Repository保存事务检查并锁定：发送设备属于该user_id、双方设备active、双方账号active、不同账号时两方向好友关系均存在。同账号的不同 active 设备可直接通信，不要求好友关系；禁止给当前设备自身投递。sender_device_id 必须等于当前 WebSocket 会话设备。
 
 设备对排序后获得事务级advisory lock，seq按该设备对的MAX(seq)+1分配；A1→B1与B1→A1共享序列。不同设备对各自从1开始。seq是整数顺序，不是时间、不参与解密、也不是所有会话共用的同步水位。
 
-数据库提交后才给发送端成功回复。没有发送给Bob的push，不需要Bob在线即可存储。部署前必须核对seq、外键和索引，见 [prepare-envelope-message-storage.sql](prepare-envelope-message-storage.sql)。message_id不再引用app.message(id)，否则可能发生23503并映射为internal_server_error。本文只改文档，不执行迁移。
+数据库提交后才给发送端成功回复。Bob 离线也能存储，在线投递见 18.13。部署前必须核对seq、外键和索引，见 [prepare-envelope-message-storage.sql](prepare-envelope-message-storage.sql)。message_id不再引用app.message(id)，否则可能发生23503并映射为internal_server_error。本文只改文档，不执行迁移。
 
 ### 18.5 成功、重复和冲突
 
@@ -1463,12 +1591,12 @@ envelope_ids必填，每次1–100个不重复的非零UUID字符串。事务验
 | chat.envelopes.ack.result | 按acknowledged_ids清理待确认记录 |
 | error | 根据error.code处理Token/公共格式错误 |
 
-在线推送可能穿插在同步或ACK响应之间。不能将“发送请求之后收到的下一条JSON”直接当作该请求响应；必须先按type分发。当前没有request_id，建议同步和ACK请求各保持清晰的顺序，避免多个同类型请求并发无法关联错误。
+在线推送可能穿插在同步或ACK响应之间。不能将“发送请求之后收到的下一条JSON”直接当作该请求响应；必须先按type分发。同步及 ACK 没有 request_id，建议同步和ACK请求各保持清晰的顺序，避免多个同类型请求并发无法关联错误。
 
 #### 保存、去重、解密和确认
 
 1. 验证JSON字段和目标设备，按envelope_id检查本地是否已保存。
-2. Base64解码packet_base64得到原始字节。与同步信封使用同一个保存/处理函数，避免两套行为。
+2. 先检查 event_type。revoke 直接按 18.3.2 处理，跳过密文解码和解密。普通消息 Base64解码packet_base64得到原始字节。与同步信封使用同一个保存/处理函数，避免两套行为。
 3. 在本地事务中可靠保存完整信封及待ACK记录；已存在的信封不重复展示或重复执行棘轮解密，但可再次确认。
 4. 根据协议和sender_device_id找到会话，必要时按首次消息协议创建会话；服务器不解析或建立客户端加密会话。协议可能允许解密乱序，必须使用协议库规则。
 5. 保存成功后发送ACK，可立即确认单封，也可合并1–100封；无需等待解密成功。仅保存到内存或仅收到网络帧时不要确认。

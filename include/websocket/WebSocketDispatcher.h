@@ -28,6 +28,12 @@ struct ParsedNewMessage {
     NewTextMessageRequest request;
 };
 
+struct ParsedDeleteMessage {
+    boost::uuids::uuid request_id{};
+    boost::uuids::uuid device_id{};
+    boost::uuids::uuid target_message_id{};
+};
+
 // 主叫身份来自认证结果；被叫及请求编号来自 payload，主叫设备须匹配 Session。
 struct ParsedCallRequest {
     boost::uuids::uuid caller_id;
@@ -144,6 +150,7 @@ private:
         const boost::uuids::uuid& receiver_id, const Reply& reply) const;
     std::optional<ParsedCallRequest> parseCallRequest(const nlohmann::json& payload,
         const boost::uuids::uuid& caller_id, const Reply& reply) const;
+    std::optional<ParsedDeleteMessage> parseDeleteMessage(const nlohmann::json& payload, const Reply& reply) const;
     std::optional<ParsedNewMessage> parseNewMessage(const nlohmann::json& payload,const Reply& reply) const;
     std::optional<SyncEnvelopeRequest> parseSyncEnvelope(
         const nlohmann::json& payload, const Reply& reply) const;
