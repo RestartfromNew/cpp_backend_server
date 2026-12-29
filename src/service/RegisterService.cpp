@@ -9,7 +9,7 @@
 #include <iostream>
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
+#include "service/EmailVerificationService.h"
 
 namespace {
     const std::string EMAIL_PATTERN = "^[a-zA-Z0-9_+&*-]+(?:\\.[a-zA-Z0-9_+&*-]+)*" \
@@ -18,16 +18,9 @@ namespace {
     const std::string USERNAME_PATTERN="^[a-z0-9_.-]{3,30}$";
 
 }
-RegisterService::RegisterService(UserRepository& repository):userRepository_{repository} {
-    const char* raw_key = std::getenv("EMAIL_CODE_HMAC_KEY");
-    std::size_t decoded = 0;
-    if (raw_key == nullptr || std::char_traits<char>::length(raw_key) != code_hmac_key_.size() * 2 ||
-        sodium_hex2bin(code_hmac_key_.data(), code_hmac_key_.size(), raw_key,
-            code_hmac_key_.size() * 2, nullptr, &decoded, nullptr) != 0 || decoded != code_hmac_key_.size()) {
-        backend::logging::Logger::write(backend::logging::Level::Error, "RegisterService", "email_code_key_invalid");
-        throw std::runtime_error("EMAIL_CODE_HMAC_KEY must contain exactly 64 hexadecimal characters");
-    }
-}
+RegisterService::RegisterService(UserRepository& repository, EmailVerificationService& emailVerificationService)
+    : userRepository_(repository), emailVerificationService_(emailVerificationService) {}
+
 //默认再handler中已经进行过去掉前后空格，email已经全部转换为小写
 RegisterResult RegisterService::RegisterUserByEmail( const std::string &email,const std::string & password,  const std::string  &display_name,const std::string &username,const std::string &code) {
     backend::logging::Scope operationLog{"RegisterService", "RegisterUserByEmail"};
@@ -44,7 +37,7 @@ RegisterResult RegisterService::RegisterUserByEmail( const std::string &email,co
     if (!checkUsername(normalized_username))
         return RegisterResult{RegisterError::InvalidUsername};
     try {
-        const auto verified = verifyCode(email, code);
+        const auto verified = emailVerificationService_.verifyCode(email, code, EmailCodeType::Register);
         switch (verified.status) {
             case VerifyEmailCodeResponse::CodeDoNotMatch: return RegisterResult{RegisterError::CodeDoNotMatch};
             case VerifyEmailCodeResponse::ToMuchTry: return RegisterResult{RegisterError::ToMuchTry};
@@ -137,17 +130,6 @@ std::string RegisterService::passwordHash(const std::string &password) {
        }
 
     return std::string(hashedPassword);
-}
-EmailCodeVerificationResult RegisterService::verifyCode(const std::string& email, const std::string& code) {
-    // 与发信 Service 使用同一用途、邮箱和密钥，保持摘要字节完全一致。
-    // 非六位数字也进入失败计数，避免格式错误请求绕过尝试次数限制。
-    const bool valid_format = code.size() == 6 && code.find_first_not_of("0123456789") == std::string::npos;
-    const std::string message = "register\n" + email + "\n" + (valid_format ? code : "invalid-code");
-    std::array<unsigned char, crypto_auth_hmacsha256_BYTES> digest{};
-    crypto_auth_hmacsha256(digest.data(), reinterpret_cast<const unsigned char*>(message.data()), message.size(), code_hmac_key_.data());
-    std::array<char, crypto_auth_hmacsha256_BYTES * 2 + 1> hex{};
-    sodium_bin2hex(hex.data(), hex.size(), digest.data(), digest.size());
-    return userRepository_.verifyEmailCode(email, std::string{hex.data()});
 }
 bool RegisterService::checkEmailInfoAvaliability(const std::string &register_info) {
     return userRepository_.checkEmailAvaliability(register_info);

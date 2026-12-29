@@ -7,6 +7,7 @@
 
 
 #include "http/HttpRequest.h"
+#include "domain/EmailVerifcationResult.h"
 #include "service/UserService.h"
 #include "nlohmann/json.hpp"
 #include "http/HttpResponse.h"
@@ -53,9 +54,13 @@ public:
     HttpResponse register_installation_id(const HttpRequest& request);
     HttpResponse get_avatar(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
     HttpResponse bindingIOStoken(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
+    HttpResponse getResetEmailCode(const HttpRequest& request);
+    HttpResponse VerifyResetEmailCode(const HttpRequest& request);
+    HttpResponse ResetPassword(const HttpRequest& request);
 
 
 private:
+    HttpResponse requestEmailCode(const HttpRequest& request, EmailCodeType type);
     std::string toLower(std::string str);
     std::string conversionInput(const std::string &input);
     //Handler 保存一个service示例

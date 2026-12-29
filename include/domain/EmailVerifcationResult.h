@@ -5,9 +5,22 @@
 #ifndef CPP_BACKEND_SERVER_EMAILVERIFCATIONRESULT_H
 #define CPP_BACKEND_SERVER_EMAILVERIFCATIONRESULT_H
 #include <boost/uuid/uuid.hpp>
+#include <stdexcept>
+enum class EmailCodeType {
+    Register,Reset
+};
+
+// SQL 和验证码摘要共用同一份用途映射。
+inline const char* emailCodePurpose(EmailCodeType type) {
+    switch (type) {
+        case EmailCodeType::Register: return "register";
+        case EmailCodeType::Reset: return "reset_password";
+    }
+    throw std::invalid_argument("Invalid email code type");
+}
 
 enum class GetVerificationEmailCodeResponse {
-    EmailRegistered, ToMuchRequest, Send,UnknowError
+    EmailRegistered, ToMuchRequest, Send, UnknowError, EmailNotRegistered
 };
 enum class VerifyEmailCodeResponse {
   CodeDoNotMatch, CodeExpired,ToMuchTry,Verified

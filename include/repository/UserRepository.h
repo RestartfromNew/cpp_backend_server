@@ -51,6 +51,7 @@ enum class RevokeDeviceResult {
     AlreadyRevoked,
     DeviceNotActive
 };
+
 struct FriendRecord {
     User user;
     std::optional<boost::uuids::uuid> avatar_id;
@@ -96,11 +97,14 @@ public:
         const boost::uuids::uuid& device_id);
     std::optional<boost::uuids::uuid> saveAvatar(const boost::uuids::uuid& my_id, std::string_view avatar_bytes);
     std::optional<std::string> getAvatarById(const boost::uuids::uuid& avatar_id, const boost::uuids::uuid& my_id);
-    EmailCodeVerificationResult verifyEmailCode(const std::string& email, const std::string& code_digest_hex);
+    EmailCodeVerificationResult verifyEmailCode(const std::string& email, const std::string& code_digest_hex, EmailCodeType type);
     // code_digest_hex 为验证码 HMAC-SHA256 摘要的 64 位十六进制文本；Send 表示记录已提交。
-    GetVerificationEmailCodeResponse createEmailCodeRecord(const std::string& email, const std::string& code_digest_hex);
+    GetVerificationEmailCodeResponse createEmailCodeRecord(const std::string& email, const std::string& code_digest_hex,EmailCodeType type);
     bool checkEmailAvaliability(const std::string &register_info);
     bool checkUsernameAvaliability(const std::string &register_info);
+    std::optional<std::string> findResetPasswordHash(const boost::uuids::uuid& verification_id);
+    bool resetPassword(const boost::uuids::uuid& verification_id, const std::string& old_hash,
+                       const std::string& new_hash);
 
     // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
     std::optional<OwnAvatar> getOwnAvatar(const boost::uuids::uuid& user_id);

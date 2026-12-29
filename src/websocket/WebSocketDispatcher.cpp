@@ -1,4 +1,5 @@
 #include "common/Logger.h"
+#include "websocket/RevokeLog.h"
 //
 // Created by yangb on 2026/9/30.
 //
@@ -299,6 +300,30 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
         payload = std::move(media_payload);
     }
 
+    std::string revokeId;
+    if (payload.contains("type") && payload.at("type") == "chat.deleteMessage") {
+        using namespace backend::logging;
+        try {
+            revokeId = boost::uuids::to_string(requireUuid(payload, "request_id"));
+        } catch (const std::invalid_argument&) {
+            revokeId = "invalid_request_id";
+        }
+        Logger::write(Level::Info, "dispatcher", "revoke_received", {{"operation_id", revokeId}});
+        // 统一覆盖鉴权、设备检查、解析、入队和业务失败，仅读取服务端生成的错误码。
+        reply = [send = std::move(reply), revokeId](nlohmann::json response) {
+            const auto error = response.find("error");
+            if (error != response.end()) {
+                Logger::write(Level::Warn, "dispatcher", "revoke_failed",
+                    {{"operation_id", revokeId}, {"code", error->value("code", "unknown")}});
+            } else if (response.value("type", "") == "Online_Sync") {
+                logRevokeDelivery(response, "dispatch", revokeId);
+            }
+            const bool success = response.value("type", "") == "chat.deleteMessage.result"
+                && response.value("success", false);
+            send(std::move(response));
+            if (success) Logger::write(Level::Info, "dispatcher", "revoke_result_queued", {{"operation_id", revokeId}});
+        };
+    }
     auto authorization = payload.find("authorization");
     if (authorization == payload.end()) {
         authorization=payload.find("Authorization");
@@ -669,7 +694,8 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
         }
 
         case WebsocketRouter::DeleteMessage: {
-            Task task = [this, payload = std::move(payload), userId, authResult,
+            using namespace backend::logging;
+            Task task = [this, payload = std::move(payload), userId, authResult, revokeId,
                          session_user_id, session_device_id, reply]() mutable {
                 if (!validateSessionRequest(authResult, session_user_id, session_device_id, payload, reply)) return;
                 const auto parsed = parseDeleteMessage(payload, reply);
@@ -681,7 +707,8 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                 };
                 std::optional<std::vector<Envelope>> events;
                 try {
-                    events = threadPool_.chatService.deleteEnvelope(userId, parsed->device_id, parsed->target_message_id);
+                    Logger::write(Level::Info, "dispatcher", "revoke_validated", {{"operation_id", revokeId}});
+                    events = threadPool_.chatService.deleteEnvelope(userId, parsed->device_id, parsed->target_message_id, revokeId);
                 } catch (const std::exception&) {
                     response["error"] = {{"code", "internal_server_error"}, {"message", "Unable to revoke message"}};
                     reply(std::move(response));
@@ -693,6 +720,9 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                     return;
                 }
                 // 事务已经提交。单个设备推送失败不影响其他设备，离线时通过同步补拉。
+                Logger::write(Level::Info, "dispatcher", "revoke_committed",
+                    {{"operation_id", revokeId}, {"count", events->size()},
+                     {"outcome", events->empty() ? "duplicate" : "created"}});
                 for (const auto& envelope : *events) {
                     try {
                         reply(nlohmann::json{
@@ -703,7 +733,7 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                         });
                     } catch (const std::exception&) {
                         backend::logging::Logger::write(backend::logging::Level::Warn,
-                            "dispatcher", "revoke_push_failed", {{"seq", envelope.seq}});
+                            "dispatcher", "revoke_push_failed", {{"operation_id", revokeId}, {"reason", "worker_enqueue"}});
                     }
                 }
                 response["success"] = true;
@@ -909,6 +939,8 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
                         for (const auto& envelope : page->envelopes) {
                             if (envelope.event_type == "revoke") {
                                 envelopes.push_back(serializeRevokeEnvelope(envelope));
+                                backend::logging::Logger::write(backend::logging::Level::Info, "dispatcher", "revoke_sync_item",
+                                    {{"code", std::hash<std::string_view>{}(boost::uuids::to_string(envelope.envelope_id))}});
                                 continue;
                             }
                             envelopes.push_back({
@@ -1297,6 +1329,9 @@ std::optional<ParsedDeleteMessage> WebSocketDispatcher::parseDeleteMessage(
             throw std::invalid_argument("Delete message identifiers must be non-nil UUIDs");
         return parsed;
     } catch (const std::invalid_argument& error) {
+        backend::logging::Logger::write(backend::logging::Level::Warn, "dispatcher", "revoke_invalid_request",
+            {{"operation_id", parsed.request_id.is_nil() ? "invalid_request_id" : boost::uuids::to_string(parsed.request_id)},
+             {"reason", parsed.request_id.is_nil() ? "request_id" : parsed.device_id.is_nil() ? "device_id" : "target_message_id"}});
         nlohmann::json response{{"type", "chat.deleteMessage.result"}, {"success", false},
             {"error", {{"code", "invalid_request"}, {"message", error.what()}}}};
         if (!parsed.request_id.is_nil()) response["request_id"] = boost::uuids::to_string(parsed.request_id);

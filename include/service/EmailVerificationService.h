@@ -22,16 +22,15 @@ struct MailPayload {
 class EmailVerificationService {
 public:
     EmailVerificationService(UserRepository & user_repository);
-    GetVerificationEmailCodeResponse getVerificationEmailCode(const std::string & email);
-
-
+    GetVerificationEmailCodeResponse getVerificationEmailCode(const std::string & email, EmailCodeType type = EmailCodeType::Register);
+    // 仅验证，消费应与创建账号或重置票据在同一事务中完成。
+    EmailCodeVerificationResult verifyCode(const std::string& email, const std::string& code, EmailCodeType type);
 
 private:
     std::string generateCode();
-    std::string makeCodeDigest(const std::string& email,const std::string& code,const std::array<unsigned char, crypto_auth_hmacsha256_KEYBYTES>& key);
-    UserRepository user_repository_;
+    std::string makeCodeDigest(const std::string& email, const std::string& code, EmailCodeType type);
+    UserRepository& user_repository_;
     std::array<unsigned char, crypto_auth_hmacsha256_KEYBYTES> code_hmac_key_;
-    std::string EMAIL_CODE_HMAC_KEY;
     std::string SMTP_URL;
     std::string SMTP_USERNAME;
     std::string SMTP_PASSWORD;

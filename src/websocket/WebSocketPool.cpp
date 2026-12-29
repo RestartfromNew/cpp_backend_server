@@ -1,4 +1,5 @@
 #include "common/Logger.h"
+#include "websocket/RevokeLog.h"
 //
 // Created by yangb on 2026/9/27.
 //
@@ -125,16 +126,22 @@ void WebSocketPool::push_To_Device(const boost::uuids::uuid &device_id,  nlohman
     backend::logging::Scope operationLog{"WebSocketPool", "push_To_Device"};
     std::lock_guard lock(mutex_);
 
-    if (stopping || !initialized_)
+    if (stopping || !initialized_) {
+        backend::logging::logRevokeDelivery(message, "pool_unavailable", {}, backend::logging::Level::Warn);
         return;
+    }
     const auto element = online_connections_.find(device_id);
     if (element == online_connections_.end()) {
+        backend::logging::logRevokeDelivery(message, "offline");
         backend::logging::Logger::write(backend::logging::Level::Debug, "websocket_pool", "push_offline");
         return; // 设备离线，之后通过同步补取。
     }
     const OnlineConnection connection = element->second;
-    if (connection.worker_id >= websocket_workers_.size())
+    if (connection.worker_id >= websocket_workers_.size()) {
+        backend::logging::logRevokeDelivery(message, "invalid_worker", {}, backend::logging::Level::Warn);
         return;
+    }
+    backend::logging::logRevokeDelivery(message, "routing");
 
     websocket_workers_[connection.worker_id]->enqueuePush(connection.fd,connection.session_id,device_id,std::move(message));
     backend::logging::Logger::write(backend::logging::Level::Debug, "websocket_pool", "push_enqueued", {{"worker_id", connection.worker_id}, {"fd", connection.fd}, {"session_id", connection.session_id}});

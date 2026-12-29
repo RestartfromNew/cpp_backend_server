@@ -22,7 +22,7 @@ EmailVerificationService::EmailVerificationService(UserRepository & user_reposit
         }
         return std::string{value};
     };
-    EMAIL_CODE_HMAC_KEY=required("EMAIL_CODE_HMAC_KEY");
+    const auto EMAIL_CODE_HMAC_KEY = required("EMAIL_CODE_HMAC_KEY");
     std::size_t decoded_bytes = 0;
     if (EMAIL_CODE_HMAC_KEY.size() != code_hmac_key_.size() * 2 ||
         sodium_hex2bin(
@@ -49,23 +49,24 @@ EmailVerificationService::EmailVerificationService(UserRepository & user_reposit
     // 此事件表示环境配置加载成功，SMTP 连接和发送结果由后续发信操作确认。
     backend::logging::Logger::write(backend::logging::Level::Info, "EmailVerificationService", "smtp_config_loaded");
 }
-GetVerificationEmailCodeResponse EmailVerificationService::getVerificationEmailCode(const std::string & email) {
+GetVerificationEmailCodeResponse EmailVerificationService::getVerificationEmailCode(const std::string & email,EmailCodeType type) {
 
     std::string code=generateCode();
-    std::string digest=makeCodeDigest(email,code,code_hmac_key_);
-    const auto result =user_repository_.createEmailCodeRecord(email, digest);
+    std::string digest=makeCodeDigest(email, code, type);
+    const auto result =user_repository_.createEmailCodeRecord(email, digest,type);
     if (result != GetVerificationEmailCodeResponse::Send) {
         return result;
     }
+    const bool reset = type == EmailCodeType::Reset;
     const std::string message =
     "From: <" + SMTP_FROM + ">\r\n"
     "To: <" + email + ">\r\n"
-    "Subject: Email verification code\r\n"
+    "Subject: " + (reset ? "Password reset code" : "Email verification code") + "\r\n"
     "MIME-Version: 1.0\r\n"
     "Content-Type: text/plain; charset=UTF-8\r\n"
     "\r\n"
     "Dear Chat User:\r\n"
-    "Your verification code is " + code + ".\r\n"
+    + (reset ? "Your password reset code is " : "Your verification code is ") + code + ".\r\n"
     "It expires in 5 minutes.\r\n";
     CURL* curl = curl_easy_init();
     if (curl == nullptr) {
@@ -111,20 +112,28 @@ GetVerificationEmailCodeResponse EmailVerificationService::getVerificationEmailC
     return GetVerificationEmailCodeResponse::Send;
 
 }
+EmailCodeVerificationResult EmailVerificationService::verifyCode(
+    const std::string& email, const std::string& code, EmailCodeType type) {
+    // 格式错误同样走错误次数更新，避免绕开尝试限制。
+    const bool valid = code.size() == 6 && code.find_first_not_of("0123456789") == std::string::npos;
+    const auto digest = makeCodeDigest(email, valid ? code : "invalid-code", type);
+    return user_repository_.verifyEmailCode(email, digest, type);
+}
+
 std::string EmailVerificationService::generateCode() {
     const auto number = randombytes_uniform(1000000);
     std::string code = std::to_string(number);
     code.insert(0, 6 - code.size(), '0');
     return code;
 }
-std::string EmailVerificationService::makeCodeDigest(const std::string& email,const std::string& code,const std::array<unsigned char, crypto_auth_hmacsha256_KEYBYTES>& key) {
-    const std::string message = "register\n" + email + "\n" + code;
+std::string EmailVerificationService::makeCodeDigest(const std::string& email, const std::string& code, EmailCodeType type) {
+    const std::string message = std::string{emailCodePurpose(type)} + "\n" + email + "\n" + code;
     std::array<unsigned char, crypto_auth_hmacsha256_BYTES> digest{};
     crypto_auth_hmacsha256(
         digest.data(),
         reinterpret_cast<const unsigned char*>(message.data()),
         message.size(),
-        key.data()
+        code_hmac_key_.data()
     );
     std::array<char, crypto_auth_hmacsha256_BYTES * 2 + 1> hex{};
     sodium_bin2hex(hex.data(), hex.size(), digest.data(), digest.size());

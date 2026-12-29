@@ -1,4 +1,5 @@
 #include "common/Logger.h"
+#include "websocket/RevokeLog.h"
 //
 // Created by yangb on 2026/9/28.
 //
@@ -756,12 +757,14 @@ void WebsocketWorker::enqueuePush(int fd,std::uint64_t session_id,const boost::u
             const auto iterator = websocket_sessions_map.find(fd);
             if (iterator == websocket_sessions_map.end() ||
                 closing_sessions_.contains(fd)) {
+                backend::logging::logRevokeDelivery(message, "session_closed", {}, backend::logging::Level::Warn);
                 return;
             }
             WebSocketSession& session = *iterator->second;
             // 防止断线后 fd 被其他连接复用。
             if (session.id() != session_id ||
                 session.deviceId() != device_id) {
+                backend::logging::logRevokeDelivery(message, "session_changed", {}, backend::logging::Level::Warn);
                 return;
             }
             const std::string text = message.dump();
@@ -779,6 +782,7 @@ void WebsocketWorker::enqueuePush(int fd,std::uint64_t session_id,const boost::u
             );
             backend::logging::Logger::write(backend::logging::Level::Debug, "websocket", "push_buffered", {{"worker_id", worker_id_}, {"fd", fd}, {"session_id", session_id}, {"bytes", encoded.size()}});
             setWriteInterest(fd, true);
+            backend::logging::logRevokeDelivery(message, "buffered");
         }
     );
 }

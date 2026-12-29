@@ -47,6 +47,9 @@ X-User-Email: alice@example.com
 | GET | `/own_avatar` | 必须 | 查询当前用户的头像 |
 | GET | `/prekey_inventory` | 必须 | 查询当前用户设备的可用prekey数量，见第28节 |
 | POST | /get_email_verification_code | 不需要 | 申请注册邮箱验证码 |
+| POST | /get_reset_email_code | 不需要 | 申请找回密码验证码 |
+| POST | /verify_reset_email_code | 不需要 | 验证找回密码验证码 |
+| POST | /reset_passwords | 不需要 | 重置密码 |
 | POST | `/register_by_email` | 不需要 | 邮箱密码注册 |
 | GET | /check_registration_availability | 不需要 | 查询邮箱或用户名是否已注册 |
 | POST | `/login_by_email` | 不需要 | 验证密码并签发一次性login_ticket |
@@ -289,6 +292,68 @@ finally {
     Remove-Item -LiteralPath $bodyFile -ErrorAction SilentlyContinue
 }
 ~~~
+### 4.6 找回密码
+
+三个接口均为公开 POST，使用 HTTPS 和 `Content-Type: application/json`，无需 Access Token。客户端依次显示邮箱、验证码、新密码三个页面。请求与对应的 HTTP 200 响应如下。
+
+#### 第一步　POST /get_reset_email_code
+
+```json
+{"email":"alice@example.com"}
+```
+
+```json
+{"success":true,"code":"verification_code_requested","expires_in":300,"resend_after":60}
+```
+
+提示“如果该邮箱已注册，请查收验证码”，60 秒后允许重发。未注册或处于冷却期也返回相同结果，不会发新邮件。300 秒从验证码创建时开始计算，重复请求不会延长旧码有效期。不要先查邮箱可注册性。注册验证码不能用于找回密码。
+
+#### 第二步　POST /verify_reset_email_code
+
+```json
+{"email":"alice@example.com","verification_code":"012345"}
+```
+
+```json
+{"success":true,"verification_id":"e81eb092-b63b-4f02-9afc-4852633b3425"}
+```
+
+使用第一步的邮箱，服务端去除首尾普通空格并转小写。验证码须为六位数字字符串，保留前导零。错误的非空字符串会消耗尝试次数。重发后可能有多条有效记录，输错一次会扣减所有可尝试记录的次数。
+
+成功后立即清除验证码，只在内存中暂存返回的 `verification_id`。它可以直接授权改密，禁止记录到日志、分析事件或 URL。服务端记录首次验证时间，同一记录无法再次验码。若响应丢失、应用重启或用户切换邮箱，清除本次流程数据，冷却结束后重新申请。
+
+#### 第三步　POST /reset_passwords
+
+```json
+{"verification_id":"e81eb092-b63b-4f02-9afc-4852633b3425","new_password":"Example!839a"}
+```
+
+```json
+{"success":true}
+```
+
+路径末尾有 **s**。使用上一步返回的 UUID，无需再传邮箱或验证码。自验证成功起 10 分钟内提交。客户端本地确认两次输入一致，原样提交新密码。按 UTF-8 字节计 6–20 字节，至少含 ASCII 大写、小写、数字和一个特殊字符（如 `!`），禁止空白和 NUL，且不得与当前密码相同。
+
+提交时禁用重复点击。服务端按验证记录确定有效账号，在同一事务中消费验证记录并更新密码哈希和改密时间。改密前签发的其他旧验证码也不能再用于改密。成功后清除密码和验证 ID，返回第 5 节登录流程。接口不签发登录凭据，也不会主动注销其他设备。若提交后响应丢失，先用新密码登录确认结果，必要时重新找回。
+
+#### 错误处理
+
+按 HTTP 状态和 `error.code` 分支。
+
+| 步骤 | HTTP | error.code | 客户端处理 |
+| --- | --- | --- | --- |
+| 全部 | 400 | `invalid_json` | 检查 JSON 对象。空请求体在前两步返回 `missing_request_body` |
+| 1、2 | 400 | `missing_email`、`invalid_email` | 检查邮箱格式，最长 254 字节 |
+| 1 | 503 | `verification_email_send_failed` | 稍后重发，冷却可能已开始 |
+| 2 | 400 | `missing_verification_code`、`verification_code_mismatch` | 允许重新输入，避免自动重试 |
+| 2 | 400 / 429 | `verification_code_expired` / `verification_code_attempts_exceeded` | 冷却结束后重新申请 |
+| 3 | 400 | `invalid_verification_id`、`invalid_or_expired_verification` | 检查 UUID，失效或已使用则重新申请 |
+| 3 | 400 | `missing_new_password`、`invalid_password`、`same_password` | 留在改密页，有效期内沿用原验证 ID |
+| 全部 | 503 | `database_unavailable` | 服务暂不可用 |
+| 1、2 / 3 | 500 | `verification_code_failed` / `password_reset_failed` | 提示操作失败，避免循环重试 |
+
+部署时除第 4.4 节外，还需要 `app.email_verification_codes.verified_at`（可空 timestamptz），用途约束允许 `reset_password`，运行角色可更新 `app.password_credentials.password_hash` 和 `password_changed_at`。
+
 ## 5. 邮箱密码登录：取得一次性 login_ticket
 
 ### POST `/login_by_email`

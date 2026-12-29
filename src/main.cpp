@@ -171,7 +171,8 @@ int main()
         UserRepository userRepository{databasePool};
         RefreshTokenRepository refreshTokenRepository{databasePool};
         RefreshTokenService refreshTokenService{refreshTokenRepository};
-        RegisterService registerService{userRepository};
+        EmailVerificationService emailVerificationService{userRepository};
+        RegisterService registerService{userRepository, emailVerificationService};
 
 
 
@@ -180,7 +181,7 @@ int main()
             throw std::runtime_error("JWT_SECRET is not set or is empty");
         }
         AccessTokenService accessTokenService{secret};
-        UserService userService{userRepository,refreshTokenRepository,accessTokenService,refreshTokenService};
+        UserService userService{userRepository, refreshTokenRepository, accessTokenService, refreshTokenService, emailVerificationService};
         RefreshTokenHandler refreshTokenHandler{refreshTokenService,accessTokenService};
 
         EnvelopeRepository envelope_repository{databasePool};
@@ -217,7 +218,6 @@ int main()
                 web_socket_pool.push_To_User(friend_record.user.id, event);
             }
         });
-        EmailVerificationService emailVerificationService{userRepository};
         UserHandler userHandler{userService,registerService,loginService,keyService,web_socket_pool,
             loginTickets,emailVerificationService,apns_service};
         ChatHandler chatHandler{keyService,loginTickets};
@@ -237,6 +237,24 @@ int main()
             }
         );
 
+        router.addRoute(
+            HttpMethod::POST, "/get_reset_email_code",
+            [&userHandler](const HttpRequest& request)->HttpResponse {
+                return userHandler.getResetEmailCode(request);
+            }
+        );
+        router.addRoute(
+            HttpMethod::POST, "/verify_reset_email_code",
+            [&userHandler](const HttpRequest& request)->HttpResponse {
+                return userHandler.VerifyResetEmailCode(request);
+            }
+        );
+        router.addRoute(
+            HttpMethod::POST, "/reset_passwords",
+            [&userHandler](const HttpRequest& request)->HttpResponse {
+                return userHandler.ResetPassword(request);
+            }
+        );
         router.addProtectedRoute(
             HttpMethod::GET,
             "/own_avatar",
@@ -258,6 +276,7 @@ int main()
                 return chatHandler.uploadOneTimePrekeys(request, user_id);
             }
         );
+
         router.addProtectedRoute(
             HttpMethod::POST,
             "/get_one_time_prekey",

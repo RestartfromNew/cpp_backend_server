@@ -4,8 +4,10 @@
 //
 
 #include "service/UserService.h"
+#include "service/EmailVerificationService.h"
 
 #include <memory>
+#include <regex>
 #include <sodium/crypto_pwhash.h>
 #include <system_error>
 #include <turbojpeg.h>
@@ -18,10 +20,12 @@ UserService::UserService(
     UserRepository& repository,
     RefreshTokenRepository& refresh_token_repository,
     AccessTokenService& access_token_service,
-        RefreshTokenService& refresh_token_service
+    RefreshTokenService& refresh_token_service,
+    EmailVerificationService& emailVerificationService
 )
-    : repository_(repository), refresh_token_repository_(refresh_token_repository),
-accessTokenService_(access_token_service), refreshTokenService_(refresh_token_service)
+    : emailVerificationService_(emailVerificationService), repository_(repository),
+      accessTokenService_(access_token_service), refreshTokenService_(refresh_token_service),
+      refresh_token_repository_(refresh_token_repository)
 {
 }
 bool UserService::verifyPassword( const std::string &password_hash, const std::string &password ) {
@@ -32,6 +36,35 @@ bool UserService::verifyPassword( const std::string &password_hash, const std::s
     ) == 0;
 }
 
+namespace {
+    const std::string EMAIL_PATTERN = "^[a-zA-Z0-9_+&*-]+(?:\\.[a-zA-Z0-9_+&*-]+)*" \
+        "@(?:[a-zA-Z0-9-]+\\.)+[a-zA-Z]{2,10}$";
+    // 用户名使用小写 ASCII，符号可以出现在任意位置。
+    const std::string USERNAME_PATTERN="^[a-z0-9_.-]{3,30}$";
+
+}
+bool UserService::checkPassword(const std::string &password) {
+    backend::logging::Scope operationLog{"UserService", "checkPassword"};
+    static const std::regex pattern(R"(^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[^A-Za-z0-9\s])\S{6,20}$)");
+    return std::regex_match(password, pattern);
+
+}
+std::string UserService::passwordHash(const std::string &password) {
+    backend::logging::Scope operationLog{"UserService", "passwordHash"};
+    char hashedPassword[crypto_pwhash_STRBYTES];
+    if (crypto_pwhash_str(
+           hashedPassword,
+           password.c_str(),
+           password.size(),
+           crypto_pwhash_OPSLIMIT_INTERACTIVE,
+           crypto_pwhash_MEMLIMIT_INTERACTIVE
+       ) != 0) {
+
+        throw std::runtime_error("Password hashing failed");
+       }
+
+    return std::string(hashedPassword);
+}
 std::optional<User>
 UserService::findUserByEmail(const std::string& email)
 {
@@ -222,4 +255,24 @@ std::optional<std::uint64_t> UserService::getPrekeyNumber(
     backend::logging::Scope operationLog{"UserService", "getPrekeyNumber"};
     if (user_id.is_nil() || device_id.is_nil()) return std::nullopt;
     return repository_.getPrekeyNumber(user_id, device_id);
+}
+
+EmailCodeVerificationResult UserService::verifyResetCode(const std::string& email, const std::string& code) {
+    return emailVerificationService_.verifyCode(email, code, EmailCodeType::Reset);
+}
+
+ResetPasswordResult UserService::resetPassword(const boost::uuids::uuid& verification_id,
+                                                const std::string& password) {
+    backend::logging::Scope operationLog{"UserService", "resetPassword"};
+    if (verification_id.is_nil()) return ResetPasswordResult::InvalidVerification;
+    if (password.size() > 20 || password.find('\0') != std::string::npos || !checkPassword(password))
+        return ResetPasswordResult::InvalidPassword;
+
+    // 在事务外完成耗时的密码验证与哈希，写入时再核对旧哈希和验证资格。
+    const auto old_hash = repository_.findResetPasswordHash(verification_id);
+    if (!old_hash) return ResetPasswordResult::InvalidVerification;
+    if (verifyPassword(*old_hash, password)) return ResetPasswordResult::SamePassword;
+    if (!repository_.resetPassword(verification_id, *old_hash, passwordHash(password)))
+        return ResetPasswordResult::InvalidVerification;
+    return ResetPasswordResult::Success;
 }

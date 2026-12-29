@@ -12,7 +12,7 @@
 #include "nlohmann/json.hpp"
 #include <repository/UserRepository.h>
 #include <variant>
-#include <array>
+class EmailVerificationService;
 #include "domain/EmailVerifcationResult.h"
 
 enum RegisterError{
@@ -32,7 +32,7 @@ struct RegisterResult {
 /** @brief 账号注册校验与密码哈希业务；不处理 HTTP 编解码，密码和派生哈希均不得记录。 */
 class RegisterService {
 public:
-    explicit RegisterService(UserRepository& repository);
+    explicit RegisterService(UserRepository& repository, EmailVerificationService& emailVerificationService);
     ~RegisterService()=default;
 
     RegisterResult RegisterUserByEmail( const std::string &email,const std::string & password,
@@ -44,10 +44,9 @@ private:
     bool checkDisplayName(const std::string &display_name);
     bool checkPassword(const std::string &password);
     bool checkUsername(const std::string &username);
-    EmailCodeVerificationResult verifyCode(const std::string &email,const std::string &code);
     std::string passwordHash(const std::string &password);
     UserRepository &userRepository_;
-    std::array<unsigned char, crypto_auth_hmacsha256_KEYBYTES> code_hmac_key_{};
+    EmailVerificationService& emailVerificationService_;
 };
 
 

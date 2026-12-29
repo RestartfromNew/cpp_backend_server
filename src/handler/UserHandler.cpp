@@ -51,6 +51,10 @@ HttpResponse UserHandler::FetchFriends(const HttpRequest&, const boost::uuids::u
             "fetch_friends_failed", "Unable to fetch friends");
     }
 }
+HttpResponse UserHandler::getResetEmailCode(const HttpRequest& request) {
+    backend::logging::Scope operationLog{"UserHandler", "getResetEmailCode"};
+    return requestEmailCode(request, EmailCodeType::Reset);
+}
 HttpResponse UserHandler::CheckRegistrationAvailaility(const HttpRequest& request) {
     backend::logging::Scope operationLog{"UserHandler", "CheckRegistrationAvailaility"};
     if (request.body.empty()) {
@@ -93,6 +97,121 @@ HttpResponse UserHandler::CheckRegistrationAvailaility(const HttpRequest& reques
         return ErrorResponseMaker(HttpStatus::Internal_Server_Error,
             "registration_availability_failed", "Unable to check registration availability");
     }
+}
+HttpResponse UserHandler::VerifyResetEmailCode(const HttpRequest& request) {
+    backend::logging::Scope operationLog{"UserHandler", "VerifyResetEmailCode"};
+    if (request.body.empty()) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "missing_request_body", "Request body is required");
+    }
+    const auto body = nlohmann::json::parse(request.body, nullptr, false);
+    if (body.is_discarded() || !body.is_object()) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_json", "Request body must be a valid JSON object");
+    }
+    const auto field = body.find("email");
+    if (field == body.end() || !field->is_string() || field->get_ref<const std::string&>().empty()) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "missing_email", "Email must be a non-empty string");
+    }
+
+    // 与注册入口一致，先去除首尾普通空格并转小写；同一值用于摘要、查库和收件地址。
+    const auto email = toLower(conversionInput(field->get<std::string>()));
+    static const std::regex email_pattern(R"(^[a-zA-Z0-9_+&*-]+(?:\.[a-zA-Z0-9_+&*-]+)*@(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,10}$)");
+    if (email.size() > 254 || !std::regex_match(email, email_pattern)) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_email", "Invalid email");
+    }
+
+    const auto code = body.find("verification_code");
+    if (code == body.end() || !code->is_string() || code->get_ref<const std::string&>().empty()) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "missing_verification_code",
+            "Verification code must be a non-empty string");
+    }
+
+    try {
+        // 保留前导零，非六位数字由共用验证逻辑计入错误次数。
+        const auto verified = userService_.verifyResetCode(email, code->get_ref<const std::string&>());
+        switch (verified.status) {
+            case VerifyEmailCodeResponse::CodeDoNotMatch:
+                return ErrorResponseMaker(HttpStatus::Bad_Request, "verification_code_mismatch",
+                    "Verification code is incorrect or already used");
+            case VerifyEmailCodeResponse::CodeExpired:
+                return ErrorResponseMaker(HttpStatus::Bad_Request, "verification_code_expired",
+                    "Request a new verification code");
+            case VerifyEmailCodeResponse::ToMuchTry:
+                return ErrorResponseMaker(HttpStatus::Too_Many_Requests, "verification_code_attempts_exceeded",
+                    "Request a new verification code");
+            case VerifyEmailCodeResponse::Verified: {
+                if (verified.record_id.is_nil()) break;
+                HttpResponse response;
+                response.status = HttpStatus::Ok;
+                response.headers["Content-Type"] = "application/json";
+                response.headers["Cache-Control"] = "no-store";
+                response.body = nlohmann::json{
+                    {"success", true},
+                    {"verification_id", boost::uuids::to_string(verified.record_id)}
+                }.dump();
+                return response;
+            }
+        }
+    } catch (const DatabaseError& error) {
+        backend::logging::Logger::write(backend::logging::Level::Error, "UserHandler",
+            "reset_code_database_failed", {{"code", error.code()}});
+        if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08"))
+            return ErrorResponseMaker(HttpStatus::Service_Unavailable, "database_unavailable",
+                "Service temporarily unavailable");
+    } catch (const std::exception&) {
+        backend::logging::Logger::write(backend::logging::Level::Error, "UserHandler", "reset_code_verify_failed");
+    }
+    return ErrorResponseMaker(HttpStatus::Internal_Server_Error, "verification_code_failed",
+        "Unable to verify reset code");
+}
+HttpResponse UserHandler::ResetPassword(const HttpRequest& request) {
+    backend::logging::Scope operationLog{"UserHandler", "ResetPassword"};
+    const auto body = nlohmann::json::parse(request.body, nullptr, false);
+    if (!body.is_object())
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_json", "Expected a JSON object");
+
+    const auto id = body.find("verification_id");
+    boost::uuids::uuid verificationId{};
+    try {
+        if (id != body.end() && id->is_string() && id->get_ref<const std::string&>().size() == 36)
+            verificationId = boost::uuids::string_generator{}(id->get<std::string>());
+    } catch (const std::runtime_error&) {
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_verification_id", "Invalid verification ID");
+    }
+    if (verificationId.is_nil())
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_verification_id", "Invalid verification ID");
+    const auto password = body.find("new_password");
+    if (password == body.end() || !password->is_string())
+        return ErrorResponseMaker(HttpStatus::Bad_Request, "missing_new_password", "New password is required");
+
+    try {
+        switch (userService_.resetPassword(verificationId, password->get_ref<const std::string&>())) {
+            case ResetPasswordResult::InvalidVerification:
+                return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_or_expired_verification",
+                    "Verification is invalid or expired");
+            case ResetPasswordResult::InvalidPassword:
+                return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_password", "Invalid new password");
+            case ResetPasswordResult::SamePassword:
+                return ErrorResponseMaker(HttpStatus::Bad_Request, "same_password",
+                    "New password must differ from the current password");
+            case ResetPasswordResult::Success: {
+                HttpResponse response;
+                response.status = HttpStatus::Ok;
+                response.headers["Content-Type"] = "application/json";
+                response.headers["Cache-Control"] = "no-store";
+                response.body = nlohmann::json{{"success", true}}.dump();
+                return response;
+            }
+        }
+    } catch (const DatabaseError& error) {
+        backend::logging::Logger::write(backend::logging::Level::Error, "UserHandler",
+            "password_reset_database_failed", {{"code", error.code()}});
+        if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08"))
+            return ErrorResponseMaker(HttpStatus::Service_Unavailable, "database_unavailable",
+                "Service temporarily unavailable");
+    } catch (const std::exception&) {
+        backend::logging::Logger::write(backend::logging::Level::Error, "UserHandler", "password_reset_failed");
+    }
+    return ErrorResponseMaker(HttpStatus::Internal_Server_Error, "password_reset_failed", "Unable to reset password");
 }
 HttpResponse UserHandler::ProcessFriendshipRequest(
     const HttpRequest& request, const boost::uuids::uuid& my_uuid) {
@@ -924,6 +1043,10 @@ HttpResponse UserHandler::get_avatar(const HttpRequest& request, const boost::uu
 }
 HttpResponse UserHandler::GetVerificationEmailCode(const HttpRequest& request) {
     backend::logging::Scope operationLog{"UserHandler", "GetVerificationEmailCode"};
+    return requestEmailCode(request, EmailCodeType::Register);
+}
+
+HttpResponse UserHandler::requestEmailCode(const HttpRequest& request, EmailCodeType type) {
     if (request.body.empty()) {
         return ErrorResponseMaker(HttpStatus::Bad_Request, "missing_request_body", "Request body is required");
     }
@@ -944,7 +1067,19 @@ HttpResponse UserHandler::GetVerificationEmailCode(const HttpRequest& request) {
     }
 
     try {
-        switch (emailVerificationService_.getVerificationEmailCode(email)) {
+        const auto result = emailVerificationService_.getVerificationEmailCode(email, type);
+        // 找回入口不通过响应区分已注册、未注册和冷却中的邮箱。
+        if (type == EmailCodeType::Reset && result != GetVerificationEmailCodeResponse::UnknowError) {
+            HttpResponse response;
+            response.status = HttpStatus::Ok;
+            response.headers["Content-Type"] = "application/json";
+            response.body = nlohmann::json{
+                {"success", true}, {"code", "verification_code_requested"},
+                {"expires_in", 300}, {"resend_after", 60}
+            }.dump();
+            return response;
+        }
+        switch (result) {
             case GetVerificationEmailCodeResponse::EmailRegistered:
                 return ErrorResponseMaker(HttpStatus::Conflict, "email_already_exists", "This email is already registered");
             case GetVerificationEmailCodeResponse::ToMuchRequest: {
@@ -964,13 +1099,14 @@ HttpResponse UserHandler::GetVerificationEmailCode(const HttpRequest& request) {
                 }.dump();
                 return response;
             }
+            case GetVerificationEmailCodeResponse::EmailNotRegistered:
             case GetVerificationEmailCodeResponse::UnknowError:
                 return ErrorResponseMaker(HttpStatus::Service_Unavailable,
                     "verification_email_send_failed", "Unable to send verification email");
         }
     } catch (const DatabaseError& error) {
         backend::logging::Logger::write(backend::logging::Level::Error, "UserHandler", "email_code_database_failed",
-            {{"sqlstate", error.code()}});
+            {{"code", error.code()}});
         if (error.kind() == DatabaseErrorKind::Connection || error.code().starts_with("08")) {
             return ErrorResponseMaker(HttpStatus::Service_Unavailable, "database_unavailable", "Service temporarily unavailable");
         }

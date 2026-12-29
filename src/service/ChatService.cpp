@@ -72,7 +72,8 @@ std::optional<std::vector<boost::uuids::uuid>> ChatService::ackEnvelopes(
     backend::logging::Scope operationLog{"ChatService", "ackEnvelopes"};
     return envelope_repository_.ackEnvelopes(user_id, request);
 }
-std::optional<std::vector<Envelope>> ChatService::deleteEnvelope(const boost::uuids::uuid& user_id,const boost::uuids::uuid& sender_device_id,const boost::uuids::uuid &target_message_id) {
+std::optional<std::vector<Envelope>> ChatService::deleteEnvelope(const boost::uuids::uuid& user_id,const boost::uuids::uuid& sender_device_id,const boost::uuids::uuid &target_message_id,
+        const std::string& operation_id) {
     backend::logging::Scope operationLog{"ChatService", "deleteEnvelope"};
-    return envelope_repository_.deleteEnvelope(user_id, sender_device_id, target_message_id);
+    return envelope_repository_.deleteEnvelope(user_id, sender_device_id, target_message_id, operation_id);
 }

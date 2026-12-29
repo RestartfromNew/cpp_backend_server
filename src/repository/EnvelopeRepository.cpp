@@ -5,6 +5,7 @@
 #include <boost/uuid/uuid_io.hpp>
 #include <boost/uuid/string_generator.hpp>
 #include <charconv>
+#include <functional>
 #include <stdexcept>
 #include <string_view>
 #include <system_error>
@@ -319,7 +320,8 @@ std::optional<std::vector<boost::uuids::uuid>> EnvelopeRepository::ackEnvelopes(
     }
     ids += '}';
     ConnectionLease lease{databasePool_};
-    return lease.connection().withTransaction([&]() -> std::optional<std::vector<boost::uuids::uuid>> {
+    std::vector<std::size_t> revokeDeliveries;
+    auto resultIds = lease.connection().withTransaction([&]() -> std::optional<std::vector<boost::uuids::uuid>> {
         const std::string deviceParameters[] = {
             boost::uuids::to_string(user_id), boost::uuids::to_string(request.device_id)};
         auto device = lease.connection().execute(R"(
@@ -337,101 +339,146 @@ std::optional<std::vector<boost::uuids::uuid>> EnvelopeRepository::ackEnvelopes(
             SET received_at = COALESCE(received_at, CURRENT_TIMESTAMP)
             WHERE recipient_device_id = $1::uuid
               AND envelope_id = ANY($2::uuid[])
-            RETURNING envelope_id
+            RETURNING envelope_id, COALESCE(event_type, 'message')
         )", parameters);
         std::vector<boost::uuids::uuid> acknowledged;
         acknowledged.reserve(result.rowCount());
-        for (std::size_t row = 0; row < result.rowCount(); ++row)
+        for (std::size_t row = 0; row < result.rowCount(); ++row) {
             acknowledged.push_back(boost::uuids::string_generator{}(std::string{result.value(row, 0)}));
+            if (result.value(row, 1) == "revoke")
+                revokeDeliveries.push_back(std::hash<std::string_view>{}(result.value(row, 0)));
+        }
         return acknowledged;
     }); // Reply only after commit; retries preserve the original received_at.
+    for (const auto delivery : revokeDeliveries)
+        backend::logging::Logger::write(backend::logging::Level::Info, "EnvelopeRepository",
+            "revoke_ack_committed", {{"code", delivery}});
+    return resultIds;
 }
 
 std::optional<std::vector<Envelope>> EnvelopeRepository::deleteEnvelope(const boost::uuids::uuid& user_id,
-    const boost::uuids::uuid& sender_device_id, const boost::uuids::uuid& target_message_id) {
+    const boost::uuids::uuid& sender_device_id, const boost::uuids::uuid& target_message_id,
+    const std::string& operation_id) {
+    using namespace backend::logging;
     backend::logging::Scope operationLog{"EnvelopeRepository", "deleteEnvelope"};
     if (user_id.is_nil() || sender_device_id.is_nil() || target_message_id.is_nil()) return std::nullopt;
     const auto userId = boost::uuids::to_string(user_id);
     const auto senderId = boost::uuids::to_string(sender_device_id);
     const auto targetId = boost::uuids::to_string(target_message_id);
-    ConnectionLease lease(databasePool_);
-    return lease.connection().withTransaction([&]() -> std::optional<std::vector<Envelope>> {
-        auto isolation = lease.connection().execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
-        lockMessage(lease, userId, targetId);
-        const std::string deviceParams[] = {userId, senderId};
-        auto device = lease.connection().execute(R"(
-            SELECT 1 FROM app.user_devices d JOIN app.users u ON u.id = d.user_id
-            WHERE d.user_id = $1::uuid AND d.device_id = $2::uuid
-              AND d.status = 'active' AND u.is_active
-            FOR SHARE OF d, u
-        )", deviceParams);
-        if (device.rowCount() == 0) return std::nullopt;
-        if (wasRevoked(lease, userId, targetId)) return std::vector<Envelope>{};
+    const char* stage = "connection";
+    try {
+        ConnectionLease lease(databasePool_);
+        stage = "begin";
+        return lease.connection().withTransaction([&]() -> std::optional<std::vector<Envelope>> {
+            auto isolation = lease.connection().execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+            stage = "message_lock";
+            lockMessage(lease, userId, targetId);
+            stage = "device_check";
+            const std::string deviceParams[] = {userId, senderId};
+            auto device = lease.connection().execute(R"(
+                SELECT 1 FROM app.user_devices d JOIN app.users u ON u.id = d.user_id
+                WHERE d.user_id = $1::uuid AND d.device_id = $2::uuid
+                  AND d.status = 'active' AND u.is_active
+                FOR SHARE OF d, u
+            )", deviceParams);
+            if (device.rowCount() == 0) {
+                Logger::write(Level::Warn, "EnvelopeRepository", "revoke_rejected",
+                    {{"operation_id", operation_id}, {"reason", "device_unavailable"}});
+                return std::nullopt;
+            }
+            stage = "duplicate_check";
+            if (wasRevoked(lease, userId, targetId)) {
+                stage = "commit";
+                return std::vector<Envelope>{};
+            }
+            stage = "find_originals";
 
-        // 只允许撤回本账号发出的普通消息，跨设备撤回时也通知原发送设备。
-        const std::string params[] = {userId, targetId};
-        auto originals = lease.connection().execute(R"(
-            SELECT e.sender_device_id, e.recipient_device_id
-            FROM app.message_envelopes e
-            JOIN app.user_devices d ON d.device_id = e.sender_device_id
-            WHERE d.user_id = $1::uuid AND e.message_id = $2::uuid
-              AND COALESCE(e.event_type, 'message') = 'message'
-            ORDER BY e.envelope_id
-            FOR UPDATE OF e
-        )", params);
-        if (originals.rowCount() == 0) return std::nullopt;
-        // 沿原设备对追加事件，避免跨设备撤回后原设备对的 MAX(seq) 回退。
-        std::set<std::pair<std::string, std::string>> routes;
-        std::set<std::pair<std::string, std::string>> pairs;
-        for (std::size_t i = 0; i < originals.rowCount(); ++i) {
-            const std::string origin{originals.value(i, 0)};
-            const std::string recipient{originals.value(i, 1)};
-            routes.emplace(origin, recipient);
-            if (origin != senderId) routes.emplace(senderId, origin);
-        }
-        // 按统一顺序锁设备对，避免两个跨设备撤回反向取锁。
-        for (const auto& [from, to] : routes) pairs.emplace(std::minmax(from, to));
-        for (const auto& [first, second] : pairs) lockDevicePair(lease, first, second);
+            // 只允许撤回本账号发出的普通消息，跨设备撤回时也通知原发送设备。
+            const std::string params[] = {userId, targetId};
+            auto originals = lease.connection().execute(R"(
+                SELECT e.sender_device_id, e.recipient_device_id
+                FROM app.message_envelopes e
+                JOIN app.user_devices d ON d.device_id = e.sender_device_id
+                WHERE d.user_id = $1::uuid AND e.message_id = $2::uuid
+                  AND COALESCE(e.event_type, 'message') = 'message'
+                ORDER BY e.envelope_id
+                FOR UPDATE OF e
+            )", params);
+            if (originals.rowCount() == 0) {
+                Logger::write(Level::Warn, "EnvelopeRepository", "revoke_rejected",
+                    {{"operation_id", operation_id}, {"reason", "not_found_or_not_author"}});
+                return std::nullopt;
+            }
+            stage = "pair_lock";
+            // 沿原设备对追加事件，避免跨设备撤回后原设备对的 MAX(seq) 回退。
+            std::set<std::pair<std::string, std::string>> routes;
+            std::set<std::pair<std::string, std::string>> pairs;
+            for (std::size_t i = 0; i < originals.rowCount(); ++i) {
+                const std::string origin{originals.value(i, 0)};
+                const std::string recipient{originals.value(i, 1)};
+                routes.emplace(origin, recipient);
+                if (origin != senderId) routes.emplace(senderId, origin);
+            }
+            // 按统一顺序锁设备对，避免两个跨设备撤回反向取锁。
+            for (const auto& [from, to] : routes) pairs.emplace(std::minmax(from, to));
+            for (const auto& [first, second] : pairs) lockDevicePair(lease, first, second);
 
-        // 同一撤回事件共享 message_id，每条投递路径单独生成 envelope_id 和 seq。
-        auto event = lease.connection().execute("SELECT gen_random_uuid()");
-        const std::string eventId{event.value(0, 0)};
-        std::vector<Envelope> events;
-        events.reserve(routes.size());
-        for (const auto& [from, to] : routes) {
-            const std::string eventParams[] = {from, to, eventId, targetId};
-            auto inserted = lease.connection().execute(R"(
-                INSERT INTO app.message_envelopes (
-                    sender_device_id, recipient_device_id, message_id, target_message_id,
-                    event_type, protocol_version, packet, seq
-                )
-                SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid,
-                       'revoke', NULL, NULL, COALESCE(MAX(seq), 0) + 1
-                FROM app.message_envelopes
-                WHERE LEAST(sender_device_id, recipient_device_id) = LEAST($1::uuid, $2::uuid)
-                  AND GREATEST(sender_device_id, recipient_device_id) = GREATEST($1::uuid, $2::uuid)
-                RETURNING envelope_id, seq, floor(EXTRACT(EPOCH FROM created_at) * 1000)::bigint
-            )", eventParams);
-            if (inserted.rowCount() != 1) throw std::runtime_error("Missing revoke envelope");
-            auto& envelope = events.emplace_back();
-            envelope.envelope_id = boost::uuids::string_generator{}(std::string{inserted.value(0, 0)});
-            envelope.message_id = boost::uuids::string_generator{}(eventId);
-            envelope.sender_device_id = boost::uuids::string_generator{}(from);
-            envelope.recipient_device_id = boost::uuids::string_generator{}(to);
-            envelope.seq = parseSeq(inserted.value(0, 1));
-            envelope.created_at_ms = parseCreatedAt(inserted.value(0, 2));
-            envelope.event_type = "revoke";
-            envelope.target_message_id = target_message_id;
-        }
+            // 同一撤回事件共享 message_id，每条投递路径单独生成 envelope_id 和 seq。
+            Logger::write(Level::Info, "EnvelopeRepository", "revoke_routes",
+                {{"operation_id", operation_id}, {"rows", originals.rowCount()}, {"count", routes.size()}});
+            stage = "event_id";
+            auto event = lease.connection().execute("SELECT gen_random_uuid()");
+            const std::string eventId{event.value(0, 0)};
+            std::vector<Envelope> events;
+            events.reserve(routes.size());
+            for (const auto& [from, to] : routes) {
+                const std::string eventParams[] = {from, to, eventId, targetId};
+                stage = "insert_event";
+                auto inserted = lease.connection().execute(R"(
+                    INSERT INTO app.message_envelopes (
+                        sender_device_id, recipient_device_id, message_id, target_message_id,
+                        event_type, protocol_version, packet, seq
+                    )
+                    SELECT $1::uuid, $2::uuid, $3::uuid, $4::uuid,
+                           'revoke', NULL, NULL, COALESCE(MAX(seq), 0) + 1
+                    FROM app.message_envelopes
+                    WHERE LEAST(sender_device_id, recipient_device_id) = LEAST($1::uuid, $2::uuid)
+                      AND GREATEST(sender_device_id, recipient_device_id) = GREATEST($1::uuid, $2::uuid)
+                    RETURNING envelope_id, seq, floor(EXTRACT(EPOCH FROM created_at) * 1000)::bigint
+                )", eventParams);
+                if (inserted.rowCount() != 1) throw std::runtime_error("Missing revoke envelope");
+                stage = "read_event";
+                auto& envelope = events.emplace_back();
+                envelope.envelope_id = boost::uuids::string_generator{}(std::string{inserted.value(0, 0)});
+                envelope.message_id = boost::uuids::string_generator{}(eventId);
+                envelope.sender_device_id = boost::uuids::string_generator{}(from);
+                envelope.recipient_device_id = boost::uuids::string_generator{}(to);
+                envelope.seq = parseSeq(inserted.value(0, 1));
+                envelope.created_at_ms = parseCreatedAt(inserted.value(0, 2));
+                envelope.event_type = "revoke";
+                envelope.target_message_id = target_message_id;
+            }
 
-        auto removed = lease.connection().execute(R"(
-            DELETE FROM app.message_envelopes e USING app.user_devices d
-            WHERE d.device_id = e.sender_device_id AND d.user_id = $1::uuid
-              AND e.message_id = $2::uuid AND COALESCE(e.event_type, 'message') = 'message'
-            RETURNING e.envelope_id
-        )", params);
-        if (removed.rowCount() != originals.rowCount())
-            throw std::runtime_error("Unexpected number of deleted envelopes");
-        return events;
-    });
+            stage = "delete_originals";
+            auto removed = lease.connection().execute(R"(
+                DELETE FROM app.message_envelopes e USING app.user_devices d
+                WHERE d.device_id = e.sender_device_id AND d.user_id = $1::uuid
+                  AND e.message_id = $2::uuid AND COALESCE(e.event_type, 'message') = 'message'
+                RETURNING e.envelope_id
+            )", params);
+            if (removed.rowCount() != originals.rowCount())
+                throw std::runtime_error("Unexpected number of deleted envelopes");
+            stage = "commit";
+            return events;
+        });
+    } catch (const DatabaseError& error) {
+        Logger::write(Level::Error, "EnvelopeRepository", "revoke_database_error",
+            {{"operation_id", operation_id}, {"operation", stage}, {"code", error.code()},
+             {"kind", static_cast<int>(error.kind())}});
+        throw;
+    } catch (...) {
+        Logger::write(Level::Error, "EnvelopeRepository", "revoke_transaction_error",
+            {{"operation_id", operation_id}, {"operation", stage}});
+        throw;
+    }
 }

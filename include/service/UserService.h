@@ -16,6 +16,9 @@
 #include "domain/AvatarErrorCode.h"
 #include "repository/UserRepository.h"
 class RefreshTokenService;
+class EmailVerificationService;
+
+enum class ResetPasswordResult { Success, InvalidVerification, InvalidPassword, SamePassword };
 
 enum class UserServiceErrorCode {
     UserNotFound,
@@ -44,9 +47,11 @@ public:
         UserRepository& repository,
         RefreshTokenRepository& refresh_token_repository,
         AccessTokenService& access_token_service,
-        RefreshTokenService& refresh_token_service
+        RefreshTokenService& refresh_token_service,
+        EmailVerificationService& emailVerificationService
     );
 
+    EmailCodeVerificationResult verifyResetCode(const std::string& email, const std::string& code);
     std::optional<User> findUserByEmail(const std::string& email);
     std::optional<User> findUserByUserName(const std::string& username);
     std::optional<FriendshipRequestRecord> requestFriendship(const boost::uuids::uuid& my_uuid,const boost::uuids::uuid& friend_uuid,const std::string &message);
@@ -68,9 +73,13 @@ public:
     // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
     std::optional<std::uint64_t> getPrekeyNumber(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id);
+    ResetPasswordResult resetPassword(const boost::uuids::uuid& verification_id, const std::string& password);
 
 private:
     bool verifyPassword( const std::string &password_hash, const std::string &password );
+    bool checkPassword(const std::string &password);
+    std::string passwordHash(const std::string &password);
+    EmailVerificationService& emailVerificationService_;
     UserRepository& repository_;
     AccessTokenService &accessTokenService_;
     RefreshTokenService &refreshTokenService_;

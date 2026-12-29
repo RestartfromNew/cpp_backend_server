@@ -418,7 +418,7 @@ FriendRequestProcessResult UserRepository::processFriendshipRequest(
             SET status = $2, processed_at = CURRENT_TIMESTAMP
             WHERE id = $1 AND status = 'pending'
             RETURNING id
-        )",   update);
+        )",    update);
         if (updated.rowCount() != 1) return FriendRequestProcessResult::Conflict;
 
         if (action == FriendRequestAction::Accept) {
@@ -682,7 +682,7 @@ std::optional<std::string> UserRepository::getAvatarById(const boost::uuids::uui
 }
 
 GetVerificationEmailCodeResponse UserRepository::createEmailCodeRecord(
-    const std::string& email, const std::string& code_digest_hex) {
+    const std::string& email, const std::string& code_digest_hex,EmailCodeType type) {
     backend::logging::Scope operationLog{"UserRepository", "createEmailCodeRecord"};
     if (email.empty() || email.find_first_not_of(' ') == std::string::npos || email.find('\0') != std::string::npos) {
         throw std::invalid_argument("Email must be a non-empty string");
@@ -691,7 +691,7 @@ GetVerificationEmailCodeResponse UserRepository::createEmailCodeRecord(
         throw std::invalid_argument("Verification code digest must be 64 hexadecimal characters");
     }
 
-    const std::string parameters[] = {email, code_digest_hex};
+    const std::string parameters[] = {email, emailCodePurpose(type), code_digest_hex};
     ConnectionLease lease{databasePool_};
     auto& db = lease.connection();
     return db.withTransaction([&]() -> GetVerificationEmailCodeResponse {
@@ -699,8 +699,8 @@ GetVerificationEmailCodeResponse UserRepository::createEmailCodeRecord(
         (void)db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
         (void)db.execute(R"(
             SELECT pg_advisory_xact_lock(hashtextextended(
-                'register-email-code:' || lower(btrim($1::text)), 0))
-        )", std::span{parameters}.first<1>());
+                ($2::text || '-email-code:') || lower(btrim($1::text)), 0))
+        )", std::span{parameters}.first<2>());
 
         // users 没有 email 列，登录邮箱由密码凭据表维护。
         const auto registered = db.execute(R"(
@@ -710,25 +710,28 @@ GetVerificationEmailCodeResponse UserRepository::createEmailCodeRecord(
             WHERE lower(p.login_email) = lower(btrim($1::text))
             LIMIT 1
         )", std::span{parameters}.first<1>());
-        if (registered.rowCount() != 0) return GetVerificationEmailCodeResponse::EmailRegistered;
+        if (type == EmailCodeType::Register && registered.rowCount() != 0)
+            return GetVerificationEmailCodeResponse::EmailRegistered;
+        if (type == EmailCodeType::Reset && registered.rowCount() == 0)
+            return GetVerificationEmailCodeResponse::EmailNotRegistered;
 
         // 用创建时间限流，邮件还没发送完成的申请也占用一分钟窗口。
         const auto recent = db.execute(R"(
             SELECT 1
             FROM app.email_verification_codes
-            WHERE email = lower(btrim($1::text)) AND purpose = 'register'
+            WHERE email = lower(btrim($1::text)) AND purpose = $2
               AND created_at > clock_timestamp() - INTERVAL '1 minute'
             LIMIT 1
-        )", std::span{parameters}.first<1>());
+        )", std::span{parameters}.first<2>());
         if (recent.rowCount() != 0) return GetVerificationEmailCodeResponse::ToMuchRequest;
 
-        // 不记录验证码明文。邮件成功提交后，发送流程再更新 last_sent_at。
+        // 两种用途均只保存摘要，事务提交后再发邮件。
         const auto inserted = db.execute(R"(
             INSERT INTO app.email_verification_codes (
                 email, purpose, code_digest, created_at, expires_at
             )
             VALUES (
-                lower(btrim($1::text)), 'register', decode($2::text, 'hex'),
+                lower(btrim($1::text)), $2, decode($3::text, 'hex'),
                 clock_timestamp(), clock_timestamp() + INTERVAL '5 minutes'
             )
             RETURNING id
@@ -737,26 +740,27 @@ GetVerificationEmailCodeResponse UserRepository::createEmailCodeRecord(
         return GetVerificationEmailCodeResponse::Send;
     });
 }
-EmailCodeVerificationResult UserRepository::verifyEmailCode(const std::string& email, const std::string& code_digest_hex) {
+EmailCodeVerificationResult UserRepository::verifyEmailCode(const std::string& email, const std::string& code_digest_hex, EmailCodeType type) {
     backend::logging::Scope operationLog{"UserRepository", "verifyEmailCode"};
     if (code_digest_hex.size() != 64 || code_digest_hex.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) {
         throw std::invalid_argument("Verification code digest must be 64 hexadecimal characters");
     }
-    const std::string parameters[] = {email, code_digest_hex};
+    const std::string parameters[] = {email, emailCodePurpose(type), code_digest_hex};
     ConnectionLease lease{databasePool_};
     auto& db = lease.connection();
     return db.withTransaction([&]() -> EmailCodeVerificationResult {
         (void)db.execute("SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
         (void)db.execute(R"(
             SELECT pg_advisory_xact_lock(hashtextextended(
-                'register-email-code:' || lower(btrim($1::text)), 0))
-        )", std::span{parameters}.first<1>());
+                ($2::text || '-email-code:') || lower(btrim($1::text)), 0))
+        )", std::span{parameters}.first<2>());
         // 保留所有未消费记录，区分已过期、次数耗尽和摘要不匹配。
         const auto records = db.execute(R"(
             SELECT id, expires_at > clock_timestamp(), attempt_count < max_attempts,
-                   code_digest = decode($2::text, 'hex')
+                   code_digest = decode($3::text, 'hex')
             FROM app.email_verification_codes
-            WHERE email = lower(btrim($1::text)) AND purpose = 'register' AND consumed_at IS NULL
+            WHERE email = lower(btrim($1::text)) AND purpose = $2 AND consumed_at IS NULL
+              AND (purpose <> 'reset_password' OR verified_at IS NULL)
             ORDER BY created_at DESC, id DESC
             FOR UPDATE
         )", parameters);
@@ -768,6 +772,19 @@ EmailCodeVerificationResult UserRepository::verifyEmailCode(const std::string& e
             if (records.value(row, 2) != "t") continue;
             available = true;
             if (records.value(row, 3) == "t") {
+                // 注册在创建账户时消费；重置只标记首次验证，改密时再消费。
+                if (type == EmailCodeType::Reset) {
+                    const std::string record[] = {std::string{records.value(row, 0)}};
+                    const auto verified = db.execute(R"(
+                        UPDATE app.email_verification_codes
+                        SET verified_at = clock_timestamp()
+                        WHERE id = $1::uuid AND purpose = 'reset_password'
+                          AND verified_at IS NULL AND consumed_at IS NULL
+                          AND expires_at > clock_timestamp() AND attempt_count < max_attempts
+                        RETURNING id
+                    )", record);
+                    if (verified.rowCount() != 1) return {VerifyEmailCodeResponse::CodeExpired};
+                }
                 return {VerifyEmailCodeResponse::Verified, parseId(records.value(row, 0))};
             }
         }
@@ -778,9 +795,10 @@ EmailCodeVerificationResult UserRepository::verifyEmailCode(const std::string& e
         // 任意记录都可匹配，因此一次错误对所有仍有效的候选记录统一扣减。
         (void)db.execute(R"(
             UPDATE app.email_verification_codes SET attempt_count = attempt_count + 1
-            WHERE email = lower(btrim($1::text)) AND purpose = 'register' AND consumed_at IS NULL
+            WHERE email = lower(btrim($1::text)) AND purpose = $2 AND consumed_at IS NULL
+              AND (purpose <> 'reset_password' OR verified_at IS NULL)
               AND expires_at > clock_timestamp() AND attempt_count < max_attempts
-        )", std::span{parameters}.first<1>());
+        )", std::span{parameters}.first<2>());
         return {VerifyEmailCodeResponse::CodeDoNotMatch};
     });
 }
@@ -849,4 +867,69 @@ std::optional<std::uint64_t> UserRepository::getPrekeyNumber(
     if (error != std::errc{} || end != text.data() + text.size())
         throw std::runtime_error("Invalid prekey inventory count");
     return count;
+}
+std::optional<std::string> UserRepository::findResetPasswordHash(const boost::uuids::uuid& verification_id) {
+    backend::logging::Scope operationLog{"UserRepository", "findResetPasswordHash"};
+    ConnectionLease lease{databasePool_};
+    const std::string params[] = {boost::uuids::to_string(verification_id)};
+    const auto result = lease.connection().execute(R"(
+        SELECT p.password_hash
+        FROM app.email_verification_codes c
+        JOIN app.password_credentials p ON lower(p.login_email) = c.email
+        JOIN app.users u ON u.id = p.user_id AND u.is_active
+        WHERE c.id = $1::uuid AND c.purpose = 'reset_password'
+          AND c.consumed_at IS NULL AND c.attempt_count < c.max_attempts
+          AND c.verified_at < c.expires_at
+          AND c.verified_at > clock_timestamp() - INTERVAL '10 minutes'
+          AND c.created_at >= p.password_changed_at
+    )", params);
+    if (result.rowCount() != 1) return std::nullopt;
+    return std::string{result.value(0, 0)};
+}
+
+bool UserRepository::resetPassword(const boost::uuids::uuid& verification_id,
+                                   const std::string& old_hash, const std::string& new_hash) {
+    backend::logging::Scope operationLog{"UserRepository", "resetPassword"};
+    ConnectionLease lease{databasePool_};
+    auto& db = lease.connection();
+    const std::string params[] = {boost::uuids::to_string(verification_id), old_hash};
+    return db.withTransaction([&]() -> bool {
+        // 先串行化同一账号的改密。旧密码变更后，之前签发的其他验证码也不再有效。
+        const auto account = db.execute(R"(
+            SELECT p.user_id
+            FROM app.email_verification_codes c
+            JOIN app.password_credentials p ON lower(p.login_email) = c.email
+            JOIN app.users u ON u.id = p.user_id AND u.is_active
+            WHERE c.id = $1::uuid AND c.purpose = 'reset_password'
+              AND c.created_at >= p.password_changed_at AND p.password_hash = $2
+            FOR UPDATE OF p FOR SHARE OF u
+        )", params);
+        if (account.rowCount() != 1) return false;
+
+        const std::string userId{account.value(0, 0)};
+        const std::string check[] = {params[0], userId};
+        // 邮件验证码须在原有效期内验证，验证成功后另有 10 分钟提交新密码。
+        const auto consumed = db.execute(R"(
+            UPDATE app.email_verification_codes c
+            SET consumed_at = clock_timestamp()
+            FROM app.password_credentials p
+            WHERE c.id = $1::uuid AND p.user_id = $2::uuid AND lower(p.login_email) = c.email
+              AND c.purpose = 'reset_password' AND c.consumed_at IS NULL
+              AND c.attempt_count < c.max_attempts AND c.verified_at < c.expires_at
+              AND c.verified_at > clock_timestamp() - INTERVAL '10 minutes'
+              AND c.created_at >= p.password_changed_at
+            RETURNING c.id
+        )", check);
+        if (consumed.rowCount() != 1) return false;
+
+        const std::string update[] = {userId, new_hash};
+        const auto changed = db.execute(R"(
+            UPDATE app.password_credentials
+            SET password_hash = $2, password_changed_at = clock_timestamp()
+            WHERE user_id = $1::uuid
+            RETURNING user_id
+        )", update);
+        if (changed.rowCount() != 1) throw std::runtime_error("Password update failed");
+        return true;
+    });
 }

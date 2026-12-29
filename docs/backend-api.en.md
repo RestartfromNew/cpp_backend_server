@@ -47,6 +47,9 @@ Let the client calculate `Content-Length`. For ordinary protected routes, use `a
 | GET | `/own_avatar` | Required | Query the authenticated user's avatar |
 | GET | `/prekey_inventory` | Required | Available prekey inventory for an owned device; section28 |
 | POST | /get_email_verification_code | Not required | Request a registration email code |
+| POST | /get_reset_email_code | Not required | Request password recovery code |
+| POST | /verify_reset_email_code | Not required | Verify recovery code |
+| POST | /reset_passwords | Not required | Reset password |
 | POST | `/register_by_email` | Not required | Register with email and password |
 | GET | /check_registration_availability | Not required | Check email or username occupancy |
 | POST | `/login_by_email` | Not required | Validate credentials and issue a one-use login_ticket |
@@ -287,6 +290,68 @@ finally {
     Remove-Item -LiteralPath $bodyFile -ErrorAction SilentlyContinue
 }
 ~~~
+### 4.6 Password recovery
+
+Use public HTTPS POST requests with `Content-Type: application/json`. No Access Token is required. Each example shows the request followed by its HTTP 200 response.
+
+#### Step 1 — POST /get_reset_email_code
+
+```json
+{"email":"alice@example.com"}
+```
+
+```json
+{"success":true,"code":"verification_code_requested","expires_in":300,"resend_after":60}
+```
+
+Display “If this email is registered, check your inbox.” Enable resend after 60 seconds. Unknown addresses and requests during cooldown get the same response without a new email. Codes expire 300 seconds after creation. A repeat request does not extend an existing code. Skip registration availability checks. Registration codes cannot reset passwords.
+
+#### Step 2 — POST /verify_reset_email_code
+
+```json
+{"email":"alice@example.com","verification_code":"012345"}
+```
+
+```json
+{"success":true,"verification_id":"e81eb092-b63b-4f02-9afc-4852633b3425"}
+```
+
+Reuse the email from step 1. The server trims surrounding spaces and lowercases it. Keep the six digits as a string, including leading zeros. Invalid nonempty strings count as attempts against all eligible codes, including earlier codes still valid after a resend.
+
+Clear the code on success. Keep the returned `verification_id` only in memory. It authorizes a password change. Keep it out of logs, analytics and URLs. Each record can be verified once. If the response is lost, the app restarts or the email changes, discard the recovery state and request another code after cooldown.
+
+#### Step 3 — POST /reset_passwords
+
+```json
+{"verification_id":"e81eb092-b63b-4f02-9afc-4852633b3425","new_password":"Example!839a"}
+```
+
+```json
+{"success":true}
+```
+
+Use the UUID from step 2 within 10 minutes of verification. No email or code is required. Confirm both password inputs match locally and send the password unchanged. Require 6–20 UTF-8 bytes with ASCII uppercase, lowercase, a digit and a special character such as `!`. Reject whitespace, NUL and the current password.
+
+Disable duplicate submissions. The server identifies the active account from the verification record and consumes it in the same transaction as the password hash and timestamp update. Earlier codes can no longer reset this password. Clear the password and verification ID and return to section 5 for login. No login credentials are issued and existing sessions are not explicitly revoked. If the response is lost, try signing in with the new password before restarting recovery.
+
+#### Errors
+
+Branch on HTTP status and `error.code`.
+
+| Step | HTTP | error.code | Client action |
+| --- | --- | --- | --- |
+| All | 400 | `invalid_json` | Check JSON. Empty bodies in steps 1 and 2 return `missing_request_body` |
+| 1, 2 | 400 | `missing_email`, `invalid_email` | Check email format and 254-byte limit |
+| 1 | 503 | `verification_email_send_failed` | Retry after cooldown |
+| 2 | 400 | `missing_verification_code`, `verification_code_mismatch` | Allow manual correction |
+| 2 | 400 / 429 | `verification_code_expired` / `verification_code_attempts_exceeded` | Request another code after cooldown |
+| 3 | 400 | `invalid_verification_id`, `invalid_or_expired_verification` | Check UUID and restart recovery if invalid or used |
+| 3 | 400 | `missing_new_password`, `invalid_password`, `same_password` | Correct the password and reuse the ID while valid |
+| All | 503 | `database_unavailable` | Service temporarily unavailable |
+| 1, 2 / 3 | 500 | `verification_code_failed` / `password_reset_failed` | Display failure and avoid automatic retries |
+
+In addition to section 4.4, require nullable `app.email_verification_codes.verified_at` (timestamptz), support for purpose `reset_password` and permission to update `app.password_credentials.password_hash` and `password_changed_at`.
+
 ## 5. Password login: obtain a one-use login_ticket
 
 ### POST `/login_by_email`
