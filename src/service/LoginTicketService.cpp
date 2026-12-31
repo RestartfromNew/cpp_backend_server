@@ -12,14 +12,14 @@ bool LoginTicketService::validTicket(const std::string& ticket) {
 std::string LoginTicketService::hashTicket(const std::string& ticket) {
     return refresh_.RefreshTokenHash("login-ticket-v1:" + ticket);
 }
-std::optional<std::string> LoginTicketService::issue(const boost::uuids::uuid& user_id) {
+std::optional<std::string> LoginTicketService::issue(const boost::uuids::uuid& user_id, const std::string& verified_password_hash) {
     backend::logging::Scope operationLog{"LoginTicketService", "issue"};
     unsigned char bytes[32];
     randombytes_buf(bytes, sizeof bytes);
     char encoded[65];
     sodium_bin2hex(encoded, sizeof encoded, bytes, sizeof bytes);
     std::string ticket{encoded};
-    if (!repository_.issue(user_id, hashTicket(ticket))) return std::nullopt;
+    if (!repository_.issue(user_id, hashTicket(ticket), verified_password_hash)) return std::nullopt;
     return ticket;
 }
 CompletedLogin LoginTicketService::verifyDevice(const std::string& ticket, const boost::uuids::uuid& device) {

@@ -73,6 +73,7 @@ class WebSocketPool {
     void confirmMediaProbe(const boost::uuids::uuid& call_id, const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id, std::uint64_t probe_id);
     void CallDisconnectionDetection(const boost::uuids::uuid &device_id);
+    void kickoff(const boost::uuids::uuid & user_id,const std::vector<boost::uuids::uuid> &device_ids);
 
 private:
     //device_id 和worker的归谁关系

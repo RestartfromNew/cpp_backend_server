@@ -5,13 +5,17 @@
 #include <boost/uuid/string_generator.hpp>
 #include <boost/uuid/uuid_io.hpp>
 #include <stdexcept>
-bool LoginTicketRepository::issue(const boost::uuids::uuid& user_id, const std::string& hash) {
+bool LoginTicketRepository::issue(const boost::uuids::uuid& user_id, const std::string& hash, const std::string& verified_password_hash) {
     backend::logging::Scope operationLog{"LoginTicketRepository", "issue"};
     ConnectionLease lease{pool_};
     return lease.connection().withTransaction([&] {
-        const std::string accountParameters[] = {boost::uuids::to_string(user_id)};
+        // 与改密事务互斥，确保登录验证过的密码仍然有效。
+        const std::string accountParameters[] = {boost::uuids::to_string(user_id), verified_password_hash};
         auto account = lease.connection().execute(R"(
-            SELECT id FROM app.users WHERE id = $1::uuid AND is_active = TRUE FOR SHARE
+            SELECT p.user_id FROM app.password_credentials p
+            JOIN app.users u ON u.id = p.user_id AND u.is_active
+            WHERE p.user_id = $1::uuid AND p.password_hash = $2
+            FOR SHARE OF p, u
         )", accountParameters);
         if (account.rowCount() == 0) return false;
         const std::string parameters[] = {accountParameters[0], hash};

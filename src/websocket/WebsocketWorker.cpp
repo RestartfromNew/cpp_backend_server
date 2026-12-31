@@ -865,3 +865,73 @@ std::future<void> WebsocketWorker::revokeDeviceConnections(
     });
     return future;
 }
+void WebsocketWorker::enqueueKickoff(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id) {
+    transferTask([this, fd, session_id, device_id] {
+        const auto it = websocket_sessions_map.find(fd);
+        if (it == websocket_sessions_map.end()) return;
+        if (closing_sessions_.contains(fd)) return;
+        auto& session = *it->second;
+        if (session.id() != session_id ||
+            session.deviceId() != device_id) return;
+        //
+        const nlohmann::json notification{
+        {"type", "auth.session_revoked"},
+        {"payload", {
+            {"reason", "password_changed"}
+        }}
+    };
+
+        try {
+            // 2. 构造 WebSocket 文本帧
+            const std::string text = notification.dump();
+            Frame frame;
+            frame.fin = true;
+            frame.opcode = Opcode::Text;
+            frame.payload.assign(text.begin(), text.end());
+
+            const auto encoded = session.FrameEncoder(frame);
+
+            // 3. 加入发送缓冲区
+            session.connection().write(std::string_view{
+                reinterpret_cast<const char*>(encoded.data()),
+                encoded.size()
+            });
+
+            // 4. 构造 WebSocket 关闭帧
+            Frame closeFrame;
+            closeFrame.fin = true;
+            closeFrame.opcode = Opcode::Close;
+            closeFrame.payload = {0x0f, 0xa2}; // 4002
+
+            const std::string reason = "password_changed";
+
+            closeFrame.payload.insert(
+                closeFrame.payload.end(),
+                reason.begin(),
+                reason.end()
+            );
+
+            const auto closeEncoded = session.FrameEncoder(closeFrame);
+
+            session.connection().write(std::string_view{
+                reinterpret_cast<const char*>(closeEncoded.data()),
+                closeEncoded.size()
+            });
+
+            // 5. 标记正在关闭，设置两秒关闭期限
+            closing_sessions_.insert(fd);
+
+            revoke_deadlines_[fd] =
+                std::chrono::steady_clock::now() +
+                std::chrono::seconds{2};
+
+            // 6. 开启可写事件，并立即尝试发送
+            setWriteInterest(fd, true);
+            handleWritable(fd);
+
+        } catch (const std::exception&) {
+            // 即使通知发送失败，也必须关闭连接
+            removeSession(fd);
+        }
+            });
+}

@@ -6,7 +6,7 @@
 class LoginTicketRepository {
 public:
     LoginTicketRepository(DatabasePool& pool, KeyRepository& keys) : pool_(pool), keys_(keys) {}
-    bool issue(const boost::uuids::uuid& user_id, const std::string& hash);
+    bool issue(const boost::uuids::uuid& user_id, const std::string& hash, const std::string& verified_password_hash);
     LoginTicketResult complete(const std::string& hash, const std::string& refresh_hash,
         const boost::uuids::uuid* device_id, const DeviceRegistrationInput* registration);
 private:

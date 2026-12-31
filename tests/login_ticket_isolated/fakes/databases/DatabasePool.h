@@ -16,6 +16,11 @@ struct DatabaseConnection {
  template<class F>auto withTransaction(F f){std::lock_guard lock(mutex);auto oldTickets=tickets;auto oldDevices=devices;auto oldTokens=tokens;auto oldNew=newDevices;transaction=true;try{auto result=f();if(failCommit)throw std::runtime_error("commit");transaction=false;return result;}catch(...){tickets=oldTickets;devices=oldDevices;tokens=oldTokens;newDevices=oldNew;transaction=false;throw;}}
  TestRows execute(std::string_view sql,std::span<const std::string> p = {}){
   if(!transaction)throw std::runtime_error("not in transaction");
+  if(sql.find("SELECT p.user_id FROM app.password_credentials")!=sql.npos){
+   if(sql.find("FOR SHARE OF p")==sql.npos||sql.find("p.password_hash = $2")==sql.npos||p.size()!=2)
+    throw std::runtime_error("password recheck missing");
+   return active && p[1]=="password"?TestRows{{{p[0]}}}:TestRows{};
+  }
   if(sql.find("SELECT id FROM app.users")!=sql.npos){if(sql.find("FOR SHARE")==sql.npos)throw std::runtime_error("account lock missing");return active?TestRows{{{p[0]}}}:TestRows{};}
   if(sql.find("INSERT INTO app.login_tickets")!=sql.npos){tickets[p[1]]={p[0]};return {{{p[1]}}};}
   if(sql.find("SELECT user_id FROM app.login_tickets")!=sql.npos){if(sql.find("FOR UPDATE")==sql.npos||sql.find("clock_timestamp()")==sql.npos)throw std::runtime_error("ticket lock/expiry missing");auto it=tickets.find(p[0]);if(it==tickets.end()||it->second.used||it->second.expired)return {};auto user=it->second.user;if(expireAfterRead)it->second.expired=true;return {{{user}}};}

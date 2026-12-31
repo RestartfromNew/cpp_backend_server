@@ -8,6 +8,7 @@
 #include <optional>
 #include <string_view>
 #include <variant>
+#include <vector>
 #include <functional>
 
 
@@ -18,7 +19,13 @@
 class RefreshTokenService;
 class EmailVerificationService;
 
-enum class ResetPasswordResult { Success, InvalidVerification, InvalidPassword, SamePassword };
+enum class ResetPasswordStatus { Success, InvalidVerification, InvalidPassword, SamePassword };
+
+struct ResetPasswordResult {
+    ResetPasswordStatus status;
+    boost::uuids::uuid user_id{};
+    std::vector<boost::uuids::uuid> device_ids{};
+};
 
 enum class UserServiceErrorCode {
     UserNotFound,

@@ -12,6 +12,7 @@
 #include <variant>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <exception>
 
@@ -103,8 +104,10 @@ public:
     bool checkEmailAvaliability(const std::string &register_info);
     bool checkUsernameAvaliability(const std::string &register_info);
     std::optional<std::string> findResetPasswordHash(const boost::uuids::uuid& verification_id);
-    bool resetPassword(const boost::uuids::uuid& verification_id, const std::string& old_hash,
-                       const std::string& new_hash);
+    // 成功返回用户 ID 和设备列表（可为空），验证失效返回 nullopt。
+    using ResetAccount = std::pair<boost::uuids::uuid, std::vector<boost::uuids::uuid>>;
+    std::optional<ResetAccount> resetPassword(
+        const boost::uuids::uuid& verification_id, const std::string& old_hash, const std::string& new_hash);
 
     // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
     std::optional<OwnAvatar> getOwnAvatar(const boost::uuids::uuid& user_id);

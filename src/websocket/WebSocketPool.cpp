@@ -936,6 +936,25 @@ bool WebSocketPool::isDeviceOnline(const boost::uuids::uuid &device_id) {
     }
     return true;
 }
+void WebSocketPool::kickoff(const boost::uuids::uuid & user_id,const std::vector<boost::uuids::uuid> &device_ids) {
+    for (auto device_id : device_ids) {
+        std::lock_guard lock(mutex_);
+        const auto record = online_connections_.find(device_id);
+        if (record == online_connections_.end()) continue;
+        const auto& connection = record->second;
+        if (connection.user_id != user_id) continue;
+        if (connection.worker_id >= websocket_workers_.size()) continue;
+        try {
+            websocket_workers_[connection.worker_id]->enqueueKickoff(
+                connection.fd, connection.session_id, device_id);
+        } catch (...) {
+            // 单台设备投递失败，继续处理其余设备。
+            backend::logging::Logger::write(backend::logging::Level::Error,
+                "WebSocketPool", "kickoff_enqueue_failed",
+                {{"worker_id", connection.worker_id}, {"session_id", connection.session_id}});
+        }
+    }
+}
 
 void WebSocketPool::queryCallState(const boost::uuids::uuid& call_id,
     const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {

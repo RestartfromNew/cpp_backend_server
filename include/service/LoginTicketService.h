@@ -7,7 +7,7 @@ class LoginTicketService {
 public:
     LoginTicketService(LoginTicketRepository& repository, AccessTokenService& access,
         RefreshTokenService& refresh) : repository_(repository), access_(access), refresh_(refresh) {}
-    std::optional<std::string> issue(const boost::uuids::uuid& user_id);
+    std::optional<std::string> issue(const boost::uuids::uuid& user_id, const std::string& verified_password_hash);
     // 两完成入口共用一次性 ticket；失败按 LoginTicketStatus 返回，基础设施异常向 HTTP 边界传播。
     CompletedLogin verifyDevice(const std::string& ticket, const boost::uuids::uuid& device);
     CompletedLogin registerDevice(const std::string& ticket, const DeviceRegistrationInput& input);

@@ -264,15 +264,16 @@ EmailCodeVerificationResult UserService::verifyResetCode(const std::string& emai
 ResetPasswordResult UserService::resetPassword(const boost::uuids::uuid& verification_id,
                                                 const std::string& password) {
     backend::logging::Scope operationLog{"UserService", "resetPassword"};
-    if (verification_id.is_nil()) return ResetPasswordResult::InvalidVerification;
+    if (verification_id.is_nil()) return {ResetPasswordStatus::InvalidVerification};
     if (password.size() > 20 || password.find('\0') != std::string::npos || !checkPassword(password))
-        return ResetPasswordResult::InvalidPassword;
+        return {ResetPasswordStatus::InvalidPassword};
 
     // 在事务外完成耗时的密码验证与哈希，写入时再核对旧哈希和验证资格。
     const auto old_hash = repository_.findResetPasswordHash(verification_id);
-    if (!old_hash) return ResetPasswordResult::InvalidVerification;
-    if (verifyPassword(*old_hash, password)) return ResetPasswordResult::SamePassword;
-    if (!repository_.resetPassword(verification_id, *old_hash, passwordHash(password)))
-        return ResetPasswordResult::InvalidVerification;
-    return ResetPasswordResult::Success;
+    if (!old_hash) return {ResetPasswordStatus::InvalidVerification};
+    if (verifyPassword(*old_hash, password)) return {ResetPasswordStatus::SamePassword};
+    auto account = repository_.resetPassword(verification_id, *old_hash, passwordHash(password));
+    if (!account) return {ResetPasswordStatus::InvalidVerification};
+    auto& [user_id, device_ids] = *account;
+    return {ResetPasswordStatus::Success, user_id, std::move(device_ids)};
 }

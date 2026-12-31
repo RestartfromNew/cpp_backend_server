@@ -13,7 +13,9 @@ int main(){
  auto done=tickets.verifyDevice(*l.login_ticket,device);require(done.result.status==LoginTicketStatus::Success&&!done.access_token.empty()&&!done.refresh_token.empty()&&pool.connection.tokens==1);require(tickets.verifyDevice(*l.login_ticket,device).result.status==LoginTicketStatus::InvalidTicket);
  
  require(tickets.verifyDevice("bad",device).result.status==LoginTicketStatus::InvalidTicket);
- auto issue=[&]{return *tickets.issue(user);};auto key=[](const std::string& ticket){return "hashed:login-ticket-v1:"+ticket;};
+ const auto ticketCount=pool.connection.tickets.size();
+ require(!tickets.issue(user,"old_hash") && pool.connection.tickets.size()==ticketCount);
+ auto issue=[&]{return *tickets.issue(user,users.row.password_hash);};auto key=[](const std::string& ticket){return "hashed:login-ticket-v1:"+ticket;};
  auto t=issue();pool.connection.tickets[key(t)].expired=true;require(tickets.verifyDevice(t,device).result.status==LoginTicketStatus::InvalidTicket);
  t=issue();pool.connection.expireAfterRead=true;require(tickets.verifyDevice(t,device).result.status==LoginTicketStatus::InvalidTicket);pool.connection.expireAfterRead=false;
  t=issue();pool.connection.devices[deviceText].user="other";require(tickets.verifyDevice(t,device).result.status==LoginTicketStatus::DeviceNotOwned&&!pool.connection.tickets[key(t)].used);pool.connection.devices[deviceText].user=boost::uuids::to_string(user);pool.connection.devices[deviceText].status="revoked";require(tickets.verifyDevice(t,device).result.status==LoginTicketStatus::DeviceNotActive);pool.connection.devices[deviceText].status="active";

@@ -332,7 +332,22 @@ Clear the code on success. Keep the returned `verification_id` only in memory. I
 
 Use the UUID from step 2 within 10 minutes of verification. No email or code is required. Confirm both password inputs match locally and send the password unchanged. Require 6–20 UTF-8 bytes with ASCII uppercase, lowercase, a digit and a special character such as `!`. Reject whitespace, NUL and the current password.
 
-Disable duplicate submissions. The server identifies the active account from the verification record and consumes it in the same transaction as the password hash and timestamp update. Earlier codes can no longer reset this password. Clear the password and verification ID and return to section 5 for login. No login credentials are issued and existing sessions are not explicitly revoked. If the response is lost, try signing in with the new password before restarting recovery.
+Disable duplicate submissions. HTTP 200 confirms that the password reset transaction committed. The response remains `{"success":true}` with no credentials or device list. Clear the password and verification ID and return to section 5 to sign in. If the response is lost, try the new password before restarting recovery.
+
+#### Signing out devices after a password reset
+
+One transaction consumes the verification record, updates the password and change time, invalidates outstanding valid Login Tickets and revokes all valid Refresh Tokens across the account’s devices. Earlier verification codes can no longer reset the password. Device registrations and keys are retained.
+
+After commit the server queues the following WebSocket text frame for online devices it can locate, followed by Close code `4002` with reason `password_changed`. HTTP success does not confirm delivery. A failed notification cannot roll back the reset or turn a committed reset into an HTTP failure.
+
+```json
+{"type":"auth.session_revoked","payload":{"reason":"password_changed"}}
+```
+
+1. Either the event or Close code `4002` triggers sign-out. Do not wait for both or send an application ACK. On HTTP 200 the initiating client should do the same if still signed into the affected account’s old session. HTTP and WebSocket events may arrive in either order.
+2. Invalidate only the affected old session. Stop reconnects, refresh and call recovery, end local calls and release the connection. Ignore duplicates, stale callbacks and late refresh results so a new login is unaffected.
+3. Clear that session’s Access Token, Refresh Token, Login Ticket and cached authorization headers. Keep local history, device ID and private keys. Show “Password changed. Please sign in again.” Do not revoke the device.
+4. Offline devices or clients that miss both frames may still use an issued Access Token until expiry. On `401 invalid_login_ticket` during device verification or registration, discard the ticket and repeat password login. On `401 invalid_refreshToken` during refresh, clear the session and show login without retrying. Network failures and 5xx responses alone do not indicate a password change.
 
 #### Errors
 
@@ -351,6 +366,8 @@ Branch on HTTP status and `error.code`.
 | 1, 2 / 3 | 500 | `verification_code_failed` / `password_reset_failed` | Display failure and avoid automatic retries |
 
 In addition to section 4.4, require nullable `app.email_verification_codes.verified_at` (timestamptz), support for purpose `reset_password` and permission to update `app.password_credentials.password_hash` and `password_changed_at`.
+
+The database role also needs read and update access for `app.login_tickets.consumed_at` and `app.refresh_tokens.revoked_at`, plus read access to `app.user_devices`.
 
 ## 5. Password login: obtain a one-use login_ticket
 
@@ -427,6 +444,8 @@ Clients do not need to call this endpoint before accessing other protected endpo
 ## 7. Obtain a New Access Token Using a Refresh Token
 
 ### GET `/refresh_token`
+
+After a password reset, old Refresh Tokens return `401 invalid_refreshToken`. See section 4.6 for sign-out handling.
 
 No Access Token is required, but the plaintext Refresh Token must be submitted in a JSON body:
 
@@ -1657,6 +1676,7 @@ Unconfirmed closure (202):
 
 - Self-revocation: status=revoked in either 200 or 202 confirms revocation. Immediately stop sends, refresh, reconnect and automatic login. 200 confirms server cleanup; for 202, wait a bounded time and cancel the local connection. Never keep using tokens while waiting.
 - Close code 4001 with reason device_revoked: terminate the corresponding current login session, clear credentials and request login. A stale connection callback must not clear a newer login session.
+- Handle `auth.session_revoked` (`password_changed`) or Close code `4002` as described in section 4.6. Code `4001` remains reserved for device revocation.
 - A revoking B must not log A out. HTTP responds to A; B handles its own Close notification. A cannot claim that B erased credentials.
 - A missing Close reason or generic network failure is not proof of revocation. An explicit identity rejection is needed for recovery. Handshake device_not_active covers several invalid states and iOS access to handshake JSON remains unverified; no dedicated status endpoint exists yet.
 - Stop the receive task and release WebSocket; delete both tokens and cached headers; cancel refresh/reconnect tasks; guard against late refresh responses restoring credentials; show login. Persistent deletion failure needs retry with credential use disabled.

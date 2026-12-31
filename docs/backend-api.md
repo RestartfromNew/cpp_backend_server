@@ -334,7 +334,22 @@ finally {
 
 路径末尾有 **s**。使用上一步返回的 UUID，无需再传邮箱或验证码。自验证成功起 10 分钟内提交。客户端本地确认两次输入一致，原样提交新密码。按 UTF-8 字节计 6–20 字节，至少含 ASCII 大写、小写、数字和一个特殊字符（如 `!`），禁止空白和 NUL，且不得与当前密码相同。
 
-提交时禁用重复点击。服务端按验证记录确定有效账号，在同一事务中消费验证记录并更新密码哈希和改密时间。改密前签发的其他旧验证码也不能再用于改密。成功后清除密码和验证 ID，返回第 5 节登录流程。接口不签发登录凭据，也不会主动注销其他设备。若提交后响应丢失，先用新密码登录确认结果，必要时重新找回。
+提交时禁用重复点击。服务端按验证记录确定账号。HTTP 200 表示改密事务已提交，响应仍只有 `{"success":true}`。接口不会签发新凭据，也不返回设备列表。清除密码和验证 ID，返回第 5 节重新登录。若响应丢失，先用新密码尝试登录，必要时重新找回。
+
+#### 改密成功后，所有设备如何退出登录
+
+同一事务会消费验证记录、更新密码和改密时间、使该账号未使用的有效 Login Ticket 失效，并撤销该账号所有设备的有效 Refresh Token。改密前签发的旧验证码不能再用于改密。设备登记和密钥保留。
+
+事务提交后，服务器向该账号当前能定位到的在线设备投递以下 WebSocket 文本帧，随后发送 Close 帧，关闭码为 `4002`，原因为 `password_changed`。HTTP 成功不保证每台设备收到通知。投递失败不会回滚改密，也不会使已提交的改密返回失败。
+
+```json
+{"type":"auth.session_revoked","payload":{"reason":"password_changed"}}
+```
+
+1. 收到上述事件或 Close 码 `4002`，任一即可触发退出，无需等待另一帧或发送 ACK。执行改密的客户端收到 HTTP 200 后，若当前仍登录着该账号的旧会话，也执行同一流程。HTTP 和 WebSocket 的到达顺序不固定。
+2. 仅处理对应账号的旧会话。将该会话标记为失效，停止自动重连、刷新和通话恢复，结束本地通话并释放连接。忽略重复事件、旧连接回调和在途刷新结果，避免覆盖后续新登录。
+3. 清除该会话的 Access Token、Refresh Token、Login Ticket 和缓存的认证头，保留聊天记录、设备 ID 和加密私钥。提示“密码已修改，请重新登录”。不要调用设备撤销接口。
+4. 离线或漏收通知时，已签发的 Access Token 仍可能使用到自然过期。设备验证或登记返回 `401 invalid_login_ticket` 时丢弃旧票据，重新登录。刷新返回 `401 invalid_refreshToken` 时清理对应会话并返回登录页，不循环重试。普通断网或 5xx 不能据此判定密码已修改。
 
 #### 错误处理
 
@@ -353,6 +368,8 @@ finally {
 | 1、2 / 3 | 500 | `verification_code_failed` / `password_reset_failed` | 提示操作失败，避免循环重试 |
 
 部署时除第 4.4 节外，还需要 `app.email_verification_codes.verified_at`（可空 timestamptz），用途约束允许 `reset_password`，运行角色可更新 `app.password_credentials.password_hash` 和 `password_changed_at`。
+
+运行角色还需有权限查询并更新 `app.login_tickets.consumed_at` 和 `app.refresh_tokens.revoked_at`，以及查询 `app.user_devices`。
 
 ## 5. 邮箱密码登录：取得一次性 login_ticket
 
@@ -429,6 +446,8 @@ Content-Length: 0
 ## 7. 使用 Refresh Token 获取新的 Access Token
 
 ### GET `/refresh_token`
+
+改密后旧 Refresh Token 返回 `401 invalid_refreshToken`。客户端退出流程见第 4.6 节。
 
 无需 Access Token，但必须在 JSON 请求体提交 Refresh Token 明文：
 
@@ -1794,6 +1813,7 @@ main 已调整构造顺序并传入 Pool 引用。Pool 等待时不持有自己�
 
 - 本机发起撤销：200/202 中 status=revoked 都代表设备已撤销。立即停止发送、刷新、重连和自动登录；200 确认服务端关闭，202 则由客户端有界等待并主动取消本地连接，不能无限等待或继续用旧 Token。
 - 接收 Close code=4001、reason=device_revoked：对对应连接的当前登录会话执行本地终止和凭证清理，提示“设备已撤销，请重新登录”。不得让旧连接回调清理后来新登录的会话。
+- 收到 `auth.session_revoked`（`password_changed`）或 Close 码 `4002` 时，按第 4.6 节处理改密退出。`4001` 仍表示设备撤销。
 - A 撤销 B：HTTP 响应只给 A；不得清理 A 的凭证。B 通过自己的关闭通知处理；A 只能显示服务器连接清理结果，不能声称 B 已清除凭证。
 - Close 原因丢失时，普通断线不能视为撤销。需要通过明确的设备身份拒绝恢复判断；当前握手 device_not_active 同时覆盖多种无效状态，且未验证 iOS 能否读取失败握手 JSON。专用状态查询仍未实现。
 - 停止接收任务并释放本地 WebSocket；删除两种 Token 和请求头缓存；取消刷新/重连任务；用会话代次阻止在途刷新重新写入 Token；然后显示登录页。凭证删除失败应记录、重试，且不得恢复使用。

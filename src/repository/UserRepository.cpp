@@ -887,13 +887,13 @@ std::optional<std::string> UserRepository::findResetPasswordHash(const boost::uu
     return std::string{result.value(0, 0)};
 }
 
-bool UserRepository::resetPassword(const boost::uuids::uuid& verification_id,
-                                   const std::string& old_hash, const std::string& new_hash) {
+std::optional<UserRepository::ResetAccount> UserRepository::resetPassword(
+    const boost::uuids::uuid& verification_id, const std::string& old_hash, const std::string& new_hash) {
     backend::logging::Scope operationLog{"UserRepository", "resetPassword"};
     ConnectionLease lease{databasePool_};
     auto& db = lease.connection();
     const std::string params[] = {boost::uuids::to_string(verification_id), old_hash};
-    return db.withTransaction([&]() -> bool {
+    return db.withTransaction([&]() -> std::optional<ResetAccount> {
         // 先串行化同一账号的改密。旧密码变更后，之前签发的其他验证码也不再有效。
         const auto account = db.execute(R"(
             SELECT p.user_id
@@ -904,7 +904,7 @@ bool UserRepository::resetPassword(const boost::uuids::uuid& verification_id,
               AND c.created_at >= p.password_changed_at AND p.password_hash = $2
             FOR UPDATE OF p FOR SHARE OF u
         )", params);
-        if (account.rowCount() != 1) return false;
+        if (account.rowCount() != 1) return std::nullopt;
 
         const std::string userId{account.value(0, 0)};
         const std::string check[] = {params[0], userId};
@@ -920,7 +920,7 @@ bool UserRepository::resetPassword(const boost::uuids::uuid& verification_id,
               AND c.created_at >= p.password_changed_at
             RETURNING c.id
         )", check);
-        if (consumed.rowCount() != 1) return false;
+        if (consumed.rowCount() != 1) return std::nullopt;
 
         const std::string update[] = {userId, new_hash};
         const auto changed = db.execute(R"(
@@ -930,6 +930,40 @@ bool UserRepository::resetPassword(const boost::uuids::uuid& verification_id,
             RETURNING user_id
         )", update);
         if (changed.rowCount() != 1) throw std::runtime_error("Password update failed");
-        return true;
+
+        const std::string owner[] = {userId};
+        // 先撤销登录票据。若兑换正在进行，等待其提交后再清理新生成的刷新令牌。
+        (void)db.execute(R"(
+            UPDATE app.login_tickets
+            SET consumed_at = clock_timestamp()
+            WHERE user_id = $1::uuid AND consumed_at IS NULL AND expires_at > clock_timestamp()
+        )", owner);
+        // 刷新事务可能刚撤销旧令牌并写入新令牌。用下一条语句的新快照复查。
+        for (int attempt = 0; ; ++attempt) {
+            (void)db.execute(R"(
+                UPDATE app.refresh_tokens
+                SET revoked_at = clock_timestamp()
+                WHERE user_id = $1::uuid AND revoked_at IS NULL AND expires_at > clock_timestamp()
+            )", owner);
+            const auto remaining = db.execute(R"(
+                SELECT 1 FROM app.refresh_tokens
+                WHERE user_id = $1::uuid AND revoked_at IS NULL AND expires_at > clock_timestamp()
+                LIMIT 1
+            )", owner);
+            if (remaining.rowCount() == 0) break;
+            if (attempt == 2) throw std::runtime_error("Concurrent refresh during password reset");
+        }
+
+        // 即使某台设备没有有效的刷新令牌，也可能仍有在线连接。
+        const auto devices = db.execute(R"(
+            SELECT DISTINCT d.device_id
+            FROM app.users u JOIN app.user_devices d ON d.user_id = u.id
+            WHERE u.id = $1::uuid
+        )", owner);
+        std::vector<boost::uuids::uuid> device_ids;
+        device_ids.reserve(devices.rowCount());
+        for (std::size_t i = 0; i < devices.rowCount(); ++i)
+            device_ids.push_back(parseId(devices.value(i, 0)));
+        return ResetAccount{parseId(userId), std::move(device_ids)};
     });
 }

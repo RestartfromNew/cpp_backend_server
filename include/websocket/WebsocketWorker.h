@@ -55,6 +55,7 @@ public:
         const boost::uuids::uuid& device_id);
     // 可由外部线程调用；只排队，目标 Worker 执行时再核对 fd/session/device。
     void enqueuePush(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id,nlohmann::json message);
+    void enqueueKickoff(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id);
 private:
     std::size_t worker_id_;
     WebSocketDispatcher &dispatcher_;

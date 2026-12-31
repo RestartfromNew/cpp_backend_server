@@ -184,16 +184,24 @@ HttpResponse UserHandler::ResetPassword(const HttpRequest& request) {
         return ErrorResponseMaker(HttpStatus::Bad_Request, "missing_new_password", "New password is required");
 
     try {
-        switch (userService_.resetPassword(verificationId, password->get_ref<const std::string&>())) {
-            case ResetPasswordResult::InvalidVerification:
+        const auto result = userService_.resetPassword(verificationId, password->get_ref<const std::string&>());
+        switch (result.status) {
+            case ResetPasswordStatus::InvalidVerification:
                 return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_or_expired_verification",
                     "Verification is invalid or expired");
-            case ResetPasswordResult::InvalidPassword:
+            case ResetPasswordStatus::InvalidPassword:
                 return ErrorResponseMaker(HttpStatus::Bad_Request, "invalid_password", "Invalid new password");
-            case ResetPasswordResult::SamePassword:
+            case ResetPasswordStatus::SamePassword:
                 return ErrorResponseMaker(HttpStatus::Bad_Request, "same_password",
                     "New password must differ from the current password");
-            case ResetPasswordResult::Success: {
+            case ResetPasswordStatus::Success: {
+                // 改密已提交，下线通知失败不能改变本次 HTTP 结果。
+                try {
+                    webSocketPool_.kickoff(result.user_id, result.device_ids);
+                } catch (...) {
+                    backend::logging::Logger::write(backend::logging::Level::Error,
+                        "UserHandler", "password_reset_kickoff_failed");
+                }
                 HttpResponse response;
                 response.status = HttpStatus::Ok;
                 response.headers["Content-Type"] = "application/json";
