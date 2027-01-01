@@ -90,6 +90,7 @@ void RefreshTokenRepository::deleteRefreshToken(const std::string &refreshToken_
     DELETE FROM app.refresh_tokens WHERE token_hash = $1)",refresh_Parameters);
 
 }
+// 同一个旧令牌只能成功更新一次。若后续插入失败，事务回滚后旧记录仍保留原状态。
 bool RefreshTokenRepository::rotate(const std::string& oldTokenHash,const std::string& newTokenHash) {
     backend::logging::Scope operationLog{"RefreshTokenRepository", "rotate"};
     //更新token，必须一起成功或者一起回滚

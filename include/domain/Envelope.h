@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Represent per-device delivery data and synchronization pages.
+ * @note message_id 串起同一条消息的多份投递，envelope_id 用于逐条确认。撤回事件另有目标消息 ID。
+ */
 //
 // Created by yangb on 2026/10/13.
 //
@@ -19,6 +24,7 @@ struct Envelope {
     std::int64_t seq;
     std::int64_t created_at_ms{}; // 数据库创建时间，Unix 毫秒。
     std::vector<boost::uuids::uuid> attachment_ids;
+    // 先判断事件类型。revoke 按目标 ID 处理，不走普通消息的密文解码分支。
     std::string event_type = "message";
     boost::uuids::uuid target_message_id{}; // 仅 revoke 使用。
 

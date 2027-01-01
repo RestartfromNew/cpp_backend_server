@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Check whether an account may use a registered device.
+ * @note WebSocket 连接携带的设备 ID 需要关联到已认证账号，区分不存在、未激活和归属不符。
+ */
 //
 // Created by yangb on 2026/10/14.
 //

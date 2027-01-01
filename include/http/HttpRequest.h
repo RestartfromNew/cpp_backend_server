@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Carry the parsed HTTP method, headers and body.
+ * @note 路由先看方法与路径，具体业务参数交给对应 Handler 解析。
+ */
 //
 // Created by yangb on 2026/9/8.
 //

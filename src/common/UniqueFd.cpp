@@ -33,6 +33,7 @@ UniqueFd& UniqueFd::operator=(UniqueFd&& other) noexcept {
     if (fd_ == -1) return false;
     return true;
 }
+// 调用方从这里接手关闭责任；先清空成员，保证析构时不会关闭已经转交的 fd。
 int UniqueFd::release() noexcept {
     int old_fd = this->fd_;
     fd_ = -1;

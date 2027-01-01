@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Identify received envelopes for a single recipient device.
+ * @note 收到、解密和已读是不同阶段。这里只确认设备收到了哪些信封。
+ */
 #pragma once
 #include <boost/uuid/uuid.hpp>
 #include <vector>

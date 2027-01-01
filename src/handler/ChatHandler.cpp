@@ -71,6 +71,7 @@ bool isHexOfSize(std::string_view text, std::size_t byteCount) {
 
 ChatHandler::ChatHandler(KeyService& keyService, LoginTicketService& tickets) : keyService_(keyService), tickets_(tickets) {}
 
+// 新设备还没有正式访问令牌。客户端用密码登录取得的票据把设备登记与本次登录关联起来。
 HttpResponse ChatHandler::registerNewDevice(
     const HttpRequest& request) {
     backend::logging::Scope operationLog{"ChatHandler", "registerNewDevice"};

@@ -1,3 +1,5 @@
+# Exercise device login through HTTP endpoints.
+# 从外部响应检查票据签发与兑换，与隔离测试中的模拟事务区分开。
 """Opt-in TEST-account HTTP acceptance checks; requires a running migrated server."""
 import concurrent.futures
 import json

@@ -1,3 +1,5 @@
+# Produce disposable login fixtures for bulk import.
+# 生成文件与执行导入是两个步骤，测试数据不要混入生产账号。
 """Generate COPY fixtures, never connect to PostgreSQL. Disposable test data only."""
 from __future__ import annotations
 

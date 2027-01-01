@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Process HTTP traffic or transfer an upgrade request to WebSocket handling.
+ * @note 升级时连接所有权随 PendingWebsocket 一起移动。原 HTTP 路径不再读写这个连接。
+ */
 //
 // Created by yangb on 2026/9/11.
 //

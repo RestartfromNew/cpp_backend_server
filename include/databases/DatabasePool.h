@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Coordinate exclusive connection checkout and idle maintenance.
+ * @note 业务线程借走连接后独占使用。排查停机卡住时，先确认所有租约都已归还。
+ */
 //
 // Created by yangb on 2026/9/21.
 //
@@ -35,8 +40,12 @@ public:
     DatabasePool(DatabasePool const&)=delete;
     DatabasePool& operator=(DatabasePool const&)=delete;
     bool init(const std::string & DatabaseUrl, const DatabasePoolConfig & config);
+    /// @brief Return a checked-out connection or discard it during shutdown.
+    /// @note 归还时还要考虑池是否已关闭，不能把连接交给不再接受借用的池。
     void releaseReturnedConnections(std::unique_ptr<DatabaseConnection> connection);
     void close();
+    /// @brief Wait for an available connection or reserve capacity for a new one.
+    /// @note 达到上限时等待有时限。排查超时先检查是否有事务长期持有租约。
     std::unique_ptr<DatabaseConnection> getConnection();
 private:
     DatabasePoolConfig config_;

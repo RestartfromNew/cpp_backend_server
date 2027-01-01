@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Check upload header parsing and rejection cases.
+ * @note 只验证解析层，真正落盘还要看上传 Reactor 测试。
+ */
 #include "file/UploadHttpParser.h"
 #include <iostream>
 #include <stdexcept>

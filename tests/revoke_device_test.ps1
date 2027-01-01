@@ -1,3 +1,5 @@
+# Exercise device revocation on a disposable login.
+# 运行会撤销设备，只使用可丢弃的测试设备。
 # Destructive integration test: use a disposable active device owned by the login.
 param(
     [string]$BaseUrl = 'http://localhost:8081',

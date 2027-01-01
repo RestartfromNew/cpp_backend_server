@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Run business tasks submitted by network components.
+ * @note 队列锁只保护任务交接。取出任务后释放锁，让不同线程能并行执行查询、推送等业务。
+ */
 //
 // Created by yangb on 2026/9/28.
 //
@@ -32,6 +37,8 @@ public:
     ServiceThreadPool(int threadCount, ChatService& chatService, FileService& fileService,
         CallService& callService, ApnsService& apnsService);
     void init();
+    /// @brief Enqueue business work and notify a waiting thread.
+    /// @note 提交成功只说明进入队列，业务失败要在执行任务时处理。
     void receiveTask(Task task);
     // 停止接收后排空已入队任务并 join；由所有者线程调用，不能在自己的业务 Task 内等待自身退出。
     void close();

@@ -29,6 +29,7 @@ boost::uuids::uuid CallRepository::createCallRecord(const boost::uuids::uuid& ca
     return boost::uuids::string_generator{}(std::string{result.value(0, 0)});
 }
 
+// 一台设备可能对应多条安装绑定。设备级的 WebSocket 路由和安装级的 VoIP 路由粒度不同。
 std::vector<CallReceiverDevice> CallRepository::findReceiverDevices(const boost::uuids::uuid& user_id) {
     backend::logging::Scope operationLog{"CallRepository", "findReceiverDevices"};
     if (user_id.is_nil()) throw std::invalid_argument("Receiver must be a non-nil UUID");

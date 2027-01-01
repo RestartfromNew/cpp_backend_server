@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Handle device setup and public key requests over HTTP.
+ * @note 登记设备走登录票据流程。正常聊天数据走 WebSocketDispatcher 的信封分支。
+ */
 //
 // Created by yangb on 2026/10/8.
 //

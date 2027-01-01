@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Track upload state and correlate disk completions with socket sessions.
+ * @note 沿着读请求头、等授权、收正文、校验和收尾看状态。磁盘回调可能晚于网络断开。
+ */
 //
 // Created by yangb on 2026/11/3.
 //

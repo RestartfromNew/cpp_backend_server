@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Test encrypted delivery between devices of one account.
+ * @note 同账号设备之间的投递与发给好友的授权条件不同。
+ */
 #include "service/ChatService.h"
 #include "repository/EnvelopeRepository.h"
 #include <iostream>

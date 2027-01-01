@@ -1,3 +1,5 @@
+-- Create APNs channel storage for existing installations.
+-- 排查设备切号时先区分安装身份和推送绑定，再对照 ApnsRepository 的事务。
 -- 前置：app.installations 已按 docs/Apns.md 和安装登记 SQL 创建。
 -- 在目标数据库由有建表/授权权限的用户执行；程序不会自动执行此迁移。
 BEGIN;

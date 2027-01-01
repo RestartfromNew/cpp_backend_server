@@ -1,3 +1,7 @@
+/** @file
+ * @brief Model ticket and device changes across commit and rollback.
+ * @note 用内存快照模拟事务失败，无法重现数据库隔离级别和行锁竞争。
+ */
 #pragma once
 #include <map>
 #include <mutex>

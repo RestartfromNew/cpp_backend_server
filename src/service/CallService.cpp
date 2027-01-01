@@ -24,6 +24,7 @@ std::vector<CallReceiverDevice> CallService::findReceiverDevices(const boost::uu
     return repository_.findReceiverDevices(user_id);
 }
 
+// 此处检查的是最终落库快照。若新增结束原因，需同步核对允许值和数据库约束。
 bool CallService::finishCall(const CallEndRecord& record) {
     backend::logging::Scope operationLog{"CallService", "finishCall"};
     if (record.call_id.is_nil() || record.caller_id.is_nil() || record.receiver_id.is_nil() ||

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exercise message routing and persistence against simulated dependencies.
+ * @note 沿 Dispatcher、Service、Repository 检查调用链，数据库结果由替身提供。
+ */
 #include "websocket/WebSocketDispatcher.h"
 #include "service/ServiceThreadPool.h"
 #include "repository/EnvelopeRepository.h"

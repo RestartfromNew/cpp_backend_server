@@ -1,0 +1,12 @@
+[Unit]
+Description=Daily database cleanup
+
+[Timer]
+
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+AccuracySec=1min
+Unit=cleanup_backend_database.service
+
+[Install]
+WantedBy=timers.target

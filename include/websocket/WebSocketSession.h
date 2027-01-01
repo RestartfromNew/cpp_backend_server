@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Maintain connection identity, frame processing and heartbeat state.
+ * @note fd 可被系统复用。跨线程回来的任务需要同时核对会话编号和设备 ID。
+ */
 //
 // Created by yangb on 2026/9/28.
 //
@@ -52,8 +57,12 @@ public:
     [[nodiscard]] std::uint64_t id() const noexcept;
     Connection& connection() noexcept;
     //frame解析器
+    /// @brief Decode an incoming WebSocket frame from buffered data.
+    /// @note 协议头和负载可能分多次读到，先判断是否收齐。
     FrameParseResult FrameParse(std::string_view bytes);
     //frame编码器
+    /// @brief Serialize a WebSocket frame for the connection output buffer.
+    /// @note 编码只生成待发送字节，实际发送进度在 Worker 的可写事件中处理。
     std::vector<std::uint8_t> FrameEncoder(const Frame &frame);
     nlohmann::json ApplicationParse(const Frame& frame) const;
     void recordActivity() noexcept;
@@ -63,6 +72,8 @@ public:
     //留下心跳检测机制
     bool shouldSendPing(Clock::time_point now,std::chrono::seconds ping_interval) ;
     bool PongTimeout(Clock::time_point now,std::chrono::seconds pong_timeout) ;
+    /// @brief Record the start of a heartbeat response window.
+    /// @note 发送探测和收到 Pong 是两个时点，超时判断要知道从何时开始等。
     void markPingSent(Clock::time_point now);
     std::uint64_t getFdByDeviceId(const boost::uuids::uuid &device_id);
     boost::uuids::uuid getDeviceId();

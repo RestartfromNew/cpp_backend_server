@@ -1,3 +1,7 @@
+/** @file
+ * @brief Simulate token generation and hashing.
+ * @note 替身便于断言令牌流向，不具备生产加密能力。
+ */
 #pragma once
 #include <string>
 #include <atomic>

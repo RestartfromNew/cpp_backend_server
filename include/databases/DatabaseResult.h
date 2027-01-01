@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Own PostgreSQL result storage and expose cell views.
+ * @note value 借用查询结果的内存。跨作用域保存字段时复制为字符串，空值先用 isNull 判断。
+ */
 //
 // Created by yangb on 2026/9/4.
 //
@@ -23,7 +28,7 @@
 class DatabaseResult {
 public:
     explicit DatabaseResult(PGresult* result);
-    //四大复制都不允许
+    // 查询结果独占底层内存，禁止复制，允许移动。
 
     DatabaseResult(const DatabaseResult&) = delete;
     DatabaseResult& operator=(const DatabaseResult&) = delete;
@@ -33,7 +38,7 @@ public:
 
     /**
      *
-     * @return Return the number of rows and columns in the result
+     * @return The number of result rows.
      */
     [[nodiscard]]
     std::size_t rowCount() const noexcept;
@@ -50,7 +55,7 @@ public:
     [[nodiscard]]
 
     /**
-     *@brief return the value of Database result of one cell
+     * @brief Borrow a cell view valid only while the result storage is alive.
      */
     std::string_view value(
         std::size_t row,

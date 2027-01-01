@@ -1,3 +1,7 @@
+/** @file
+ * @brief Simulate session ownership checks.
+ * @note 用于区分设备归属失败和令牌认证失败。
+ */
 #pragma once
 #include "boost/uuid/uuid.hpp"
 #include "databases/DatabaseError.h"

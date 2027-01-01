@@ -421,6 +421,7 @@ std::optional<std::vector<Envelope>> EnvelopeRepository::deleteEnvelope(const bo
             }
             // 按统一顺序锁设备对，避免两个跨设备撤回反向取锁。
             for (const auto& [from, to] : routes) pairs.emplace(std::minmax(from, to));
+            // 撤回一次可能触及多对设备。按固定顺序获取设备对锁可减少两个并发撤回彼此等待的机会。
             for (const auto& [first, second] : pairs) lockDevicePair(lease, first, second);
 
             // 同一撤回事件共享 message_id，每条投递路径单独生成 envelope_id 和 seq。
@@ -433,6 +434,7 @@ std::optional<std::vector<Envelope>> EnvelopeRepository::deleteEnvelope(const bo
             events.reserve(routes.size());
             for (const auto& [from, to] : routes) {
                 const std::string eventParams[] = {from, to, eventId, targetId};
+                // 保留原投递路径并分配新序号。即使客户端从未收到原文，也能用 target_message_id 处理撤回。
                 stage = "insert_event";
                 auto inserted = lease.connection().execute(R"(
                     INSERT INTO app.message_envelopes (

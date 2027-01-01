@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Wire services, register routes and coordinate shutdown.
+ * @note 从 main 看依赖关系：先构造被引用的服务，再注入回调。停机时要让仍可能回调的线程先退出。
+ */
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -181,6 +186,7 @@ int main()
             throw std::runtime_error("JWT_SECRET is not set or is empty");
         }
         AccessTokenService accessTokenService{secret};
+        // 这里的依赖由 main 持有，构造函数大多只借用引用。排查回调生命周期时同时看函数末尾的关闭顺序。
         UserService userService{userRepository, refreshTokenRepository, accessTokenService, refreshTokenService, emailVerificationService};
         RefreshTokenHandler refreshTokenHandler{refreshTokenService,accessTokenService};
 
@@ -204,6 +210,7 @@ int main()
         CallService call_service{call_repository};
         ServiceThreadPool service_thread_pool(4, chat_service, file_service, call_service, apns_service);
         SessionIdentityService sessionIdentityService{userRepository};
+        // 沿这两个方向读：消息从 Worker 进入 Dispatcher，业务处理完再通过回调回到网络层。
         WebSocketDispatcher web_socket_dispatcher(service_thread_pool, authMiddleWare, sessionIdentityService,
             [&userService](const boost::uuids::uuid& user_id, std::string_view jpeg_bytes) {
                 return userService.uploadAvatar(user_id, jpeg_bytes);
@@ -527,6 +534,7 @@ int main()
             upload_reactor.settleStoppedUploads();
             throw;
         }
+        // 停止接入后先收尾文件任务，再停业务线程；最后释放网络层和仍被查询使用的连接池。
         server.stop();
         std::cout << "[server] listener closed; waiting for workers\n";
         thread_pool.close();

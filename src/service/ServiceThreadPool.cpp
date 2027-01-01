@@ -30,6 +30,7 @@ void ServiceThreadPool::init() {
 
                 {
                     std::unique_lock<std::mutex> lock(mutex_);
+                    // 停止时需要同时观察队列。还有待执行任务时继续取出，队列清空后才退出。
                     cv_.wait(lock, [this] {return stop_ || !tasks_.empty();});
                     if (stop_ && tasks_.empty()) {
                         return;

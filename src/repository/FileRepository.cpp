@@ -14,6 +14,7 @@
 
 FileRepository::FileRepository(DatabasePool& pool) : pool_(pool) {}
 
+// 并发上传可能都通过前置检查，最终以事务中能否认领这条授权为准。
 std::variant<VerifyPermissionResult, ClaimedUpload> FileRepository::claimUpload(const boost::uuids::uuid& user_id,
     const boost::uuids::uuid& upload_id, const std::string& token_hash_hex, std::uint64_t content_length) {
     const std::string parameters[] = {boost::uuids::to_string(user_id), boost::uuids::to_string(upload_id),

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Redeem a login ticket through an existing or newly registered device.
+ * @note 两种设备路径汇合到 complete，票据只能成功消费一次。事务失败时不能向客户端交付新令牌。
+ */
 #pragma once
 #include "repository/LoginTicketRepository.h"
 #include "Auth/AccessTokenService.h"

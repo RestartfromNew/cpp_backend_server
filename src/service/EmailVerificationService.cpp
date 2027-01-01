@@ -127,6 +127,7 @@ std::string EmailVerificationService::generateCode() {
     return code;
 }
 std::string EmailVerificationService::makeCodeDigest(const std::string& email, const std::string& code, EmailCodeType type) {
+    // 换行符是摘要输入的一部分，发码和验码若使用不同的拼接顺序，相同数字也无法匹配。
     const std::string message = std::string{emailCodePurpose(type)} + "\n" + email + "\n" + code;
     std::array<unsigned char, crypto_auth_hmacsha256_BYTES> digest{};
     crypto_auth_hmacsha256(

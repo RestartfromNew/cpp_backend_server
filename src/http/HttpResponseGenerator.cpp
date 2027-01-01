@@ -4,6 +4,7 @@
 
 #include "http/HttpResponseGenerator.h"
 
+// 这里是业务响应变成 HTTP 字节的边界。文件或图片正文可能包含零字节，应按实际字节数计算长度。
 std::string HttpResponseGenerator::generateHttpResponse(const HttpResponse &response) {
     std::string result;
     result+="HTTP/1.1 ";

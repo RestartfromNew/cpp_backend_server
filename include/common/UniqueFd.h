@@ -1,43 +1,34 @@
+/**
+ * @file
+ * @brief Manage exclusive ownership of a Linux file descriptor.
+ * @note get 借用，release 移交，reset 关闭旧描述符后接管新值。移动后源对象不再负责关闭。
+ */
 //
 // Created by yangb on 2026/9/7.
 //
 
 #ifndef CPP_BACKEND_SERVER_UNIQUEFD_H
 #define CPP_BACKEND_SERVER_UNIQUEFD_H
-/**
- * @brief Represents a single client TCP connection.
- *
- * Connection owns the client socket and manages the input and output
- * buffers associated with that connection.
- *
- * The underlying file descriptor is automatically released when the
- * Connection object is destroyed.
- */
-
-/** @brief 独占 Linux 文件描述符的 RAII 包装；移动转移所有权，析构关闭，不能复制或重复 close。 */
+/// @brief Close the owned descriptor on destruction unless ownership was transferred.
 class UniqueFd {
 public:
     UniqueFd()noexcept;
     explicit UniqueFd(int fd)noexcept;
     ~UniqueFd()noexcept;
-    //fd不允许共享，只能独占
-    /**
-    * @brief Constructs a Connection and takes ownership of the socket.
-    *
-    * @param fd Client socket file descriptor.
-    */
+    // 复制会让两个对象都尝试关闭同一个描述符。
     UniqueFd(const UniqueFd& other)=delete;
     UniqueFd& operator=(const UniqueFd& other)=delete;
-    //fd的所有权可以共享
+    // 移动将所有权转给新对象，原对象保留无效值。
     UniqueFd(UniqueFd&& other)noexcept;
     UniqueFd& operator=(UniqueFd&& other)noexcept;
     /**
-     *@brief Lend the file descriptor to the caller
+     * @brief Borrow the descriptor without transferring ownership.
      */
     [[nodiscard]]int get() const noexcept;
     [[nodiscard]]bool valid()const noexcept;
     /**
-     * @brief Close the resources of the fd and set it -1
+     * @brief Transfer ownership without closing the descriptor.
+     * @return The previous descriptor, or -1 if empty.
      */
     int release() noexcept;
     void reset(int new_fd=-1) noexcept;

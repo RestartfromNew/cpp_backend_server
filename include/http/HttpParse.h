@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Incrementally parse an HTTP request from buffered bytes.
+ * @note 一次读取可能只有半个请求，也可能带有后续数据。检查已消费长度再推进缓冲区。
+ */
 //
 // Created by yangb on 2026/9/8.
 //

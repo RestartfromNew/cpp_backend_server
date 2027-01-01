@@ -105,6 +105,7 @@ bool RedisClient::publishHashIfCurrent(const std::string& key, const std::string
     const std::unordered_map<std::string, std::string>& fields, std::chrono::seconds ttl) {
     backend::logging::Scope operationLog{"RedisClient", "publishHashIfCurrent"};
     const auto revision = fields.find("revision");
+    // 版本会跨 C++、字符串和 Lua 三种表示。限定为规范十进制数字后，脚本可先比长度再比字典序。
     const auto valid_revision = [](const std::string& value) {
         return !value.empty() && value[0] >= '1' && value[0] <= '9' &&
             value.size() <= 19 && value.find_first_not_of("0123456789") == std::string::npos;

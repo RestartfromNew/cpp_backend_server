@@ -66,6 +66,7 @@ void DiskPool::worker(int index) {
             std::unique_lock<std::mutex> lock{mutex_};
             cv_.wait(lock,[this]{return stopping_||!task_queue.empty();});
             if (stopping_ && task_queue.empty()) break;
+            // 先把任务从共享队列移到局部变量。出队后其他磁盘线程就可以领取下一项工作。
             task=std::move(task_queue.front());
             task_queue.pop();
             lock.unlock();

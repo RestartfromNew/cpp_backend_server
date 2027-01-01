@@ -199,6 +199,7 @@ void DatabaseConnection::commitTransaction()
     execute("COMMIT");
 }
 
+// 回滚通常发生在捕获原始异常之后。清理失败不能盖住真正导致事务中断的异常。
 void DatabaseConnection::rollbackTransactionNoThrow() noexcept
 {
     backend::logging::Scope operationLog{"DatabaseConnection", "rollbackTransactionNoThrow"};

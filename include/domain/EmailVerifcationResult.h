@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Distinguish verification purposes, attempt outcomes and record identifiers.
+ * @note 注册和重置密码复用发码逻辑，摘要与 SQL 都要使用同一个 purpose。
+ */
 //
 // Created by yangb on 2026/11/18.
 //

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Generate and verify purpose-bound email codes and submit mail.
+ * @note 发信和验码必须按相同顺序拼接用途、邮箱和验证码，前导零也属于验证码。
+ */
 //
 // Created by yangb on 2026/11/18.
 //

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Validate requests for device registration and public key material.
+ * @note 身份密钥按设备管理。排查取不到一次性密钥时要看目标设备库存而非账号合计。
+ */
 //
 // Created by yangb on 2026/10/7.
 //

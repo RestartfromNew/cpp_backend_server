@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Represent account data shared across application layers.
+ * @note 账号、登录凭据和设备分别存储。按邮箱查人时从 password_credentials 关联用户。
+ */
 //
 // Created by yangb on 2026/9/4.
 //

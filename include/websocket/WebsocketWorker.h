@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Own WebSocket sessions and process socket, task and timer events.
+ * @note 外部线程通过队列和 eventfd 唤醒 Worker。实际修改会话、刷新发送缓冲区和关闭连接都在所属 Worker 执行。
+ */
 //
 // Created by yangb on 2026/9/28.
 //
@@ -46,15 +51,25 @@ public:
     WebsocketWorker(std::size_t worker_id,WebSocketDispatcher &dispatcher,
         AuthMiddleWare &auth_middle_ware,SessionIdentityService &sessionIdentityService,WebSocketPool &pool);
     ~WebsocketWorker();
+    /// @brief Hand an accepted connection to the worker through its inbound queue.
+    /// @note 与业务任务分开唤醒，区分新连接到达和现有会话的业务结果。
     void transferSession(PendingWebsocket session);
+    /// @brief Queue work and wake the event loop through its business descriptor.
+    /// @note 任务本体留在队列，eventfd 只发唤醒信号。先入队再唤醒。
     void transferTask(Task task);
     void wakeup();
     void taskWakeup();
     void enqueuecloseSession(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id);
+    /// @brief Request device revocation on this worker and return a completion future.
+    /// @note 撤销设备使用 4001。完成信号用于服务器等待连接清理，无法证明客户端已清除凭据。
     std::future<void> revokeDeviceConnections(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id);
     // 可由外部线程调用；只排队，目标 Worker 执行时再核对 fd/session/device。
+    /// @brief Validate the destination again before buffering a text frame.
+    /// @note Pool 查到在线和任务实际执行之间可能发生重连，不能只比较 fd。
     void enqueuePush(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id,nlohmann::json message);
+    /// @brief Queue a password-change event followed by a private close frame.
+    /// @note 先把通知和关闭帧排好顺序，再尝试发送。关闭码 4002 可单独触发客户端退出。
     void enqueueKickoff(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id);
 private:
     std::size_t worker_id_;
@@ -85,10 +100,18 @@ private:
     void handleWakeup();
     void handleTask();
     void acceptingSessions(PendingWebsocket session);
+    /// @brief Retire a session and remove its matching pool index.
+    /// @note 在线目录与 Worker 的会话表分别维护，删除时要把同一连接的标识传回 Pool。
     void removeSession(int fd, bool pong_timed_out = false);
+    /// @brief Process readable frames and bind replies to the originating session.
+    /// @note 业务完成时 fd 可能已经指向新连接。回包要使用收到请求时捕获的身份。
     void handleReadable(int fd);
+    /// @brief Drain pending output and retire a closing session once drained.
+    /// @note 暂时写不完就保留缓冲区，等下次可写事件继续。
     void handleWritable(int fd);
     void setWriteInterest(int fd, bool enabled);
+    /// @brief Check heartbeat and pending forced-close deadlines.
+    /// @note 超时时刻是判断阈值，实际清理要等定时器下一次扫描。
     void handleTimer();
     SessionIdentityService &sessionIdentityService_;
     AuthMiddleWare &auth_middle_ware_;

@@ -771,6 +771,7 @@ EmailCodeVerificationResult UserRepository::verifyEmailCode(const std::string& e
             unexpired = true;
             if (records.value(row, 2) != "t") continue;
             available = true;
+            // 查询按时间倒序遍历所有候选，重发不会自动排除未过期的旧码。匹配后按用途决定消费时机。
             if (records.value(row, 3) == "t") {
                 // 注册在创建账户时消费；重置只标记首次验证，改密时再消费。
                 if (type == EmailCodeType::Reset) {
@@ -931,6 +932,7 @@ std::optional<UserRepository::ResetAccount> UserRepository::resetPassword(
         )", update);
         if (changed.rowCount() != 1) throw std::runtime_error("Password update failed");
 
+        // 用户 ID 取自锁定的凭据行。后续撤销和设备查询始终指向同一账号，不能改用客户端传入的身份。
         const std::string owner[] = {userId};
         // 先撤销登录票据。若兑换正在进行，等待其提交后再清理新生成的刷新令牌。
         (void)db.execute(R"(

@@ -1,3 +1,7 @@
+/** @file
+ * @brief Generate deterministic test material for login fixtures.
+ * @note 此实现只用于隔离测试，禁止用于真实凭据。
+ */
 #pragma once
 #include <cstddef>
 #include <atomic>

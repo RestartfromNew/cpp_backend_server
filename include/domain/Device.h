@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Represent a registered device and its account association.
+ * @note 设备记录长期存在，在线连接只在 WebSocketPool 中临时登记。查到设备不代表在线。
+ */
 //
 // Created by yangb on 2026/10/7.
 //

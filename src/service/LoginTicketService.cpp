@@ -36,6 +36,7 @@ CompletedLogin LoginTicketService::complete(const std::string& ticket, const boo
     backend::logging::Scope operationLog{"LoginTicketService", "complete"};
     if (!validTicket(ticket)) return {{LoginTicketStatus::InvalidTicket}, {}, {}};
     const auto refreshToken = refresh_.generateRefreshToken();
+    // 先生成刷新令牌原值，把摘要交给事务；事务未成功时不能把生成的凭据返回给客户端。
     const auto result = repository_.complete(hashTicket(ticket), refresh_.RefreshTokenHash(refreshToken), device, input);
     backend::logging::Logger::write(backend::logging::Level::Info, "login", "device_completion_result", {{"status", static_cast<int>(result.status)}});
     if (result.status != LoginTicketStatus::Success) return {result, {}, {}};

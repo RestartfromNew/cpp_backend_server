@@ -250,6 +250,7 @@ bool KeyRepository::createNewOnetimeKey(const boost::uuids::uuid& user_id,
     });
 }
 
+// 排查库存充足却领取失败时，分别核对目标设备、可用状态、权限以及其他事务占用的行。
 PrekeyClaimResult KeyRepository::getOneTimeKey(
     const boost::uuids::uuid& my_id, const boost::uuids::uuid& friend_id,
     const boost::uuids::uuid& device_id) {

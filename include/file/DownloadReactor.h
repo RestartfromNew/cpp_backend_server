@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Drive download authorization, disk reads and socket output.
+ * @note 下载有两个等待点：磁盘数据就绪和套接字可写。读盘完成不代表对端已经收到。
+ */
 //
 // Created by yangb on 2026/11/16.
 //
@@ -56,7 +61,11 @@ private:
     bool submitOpenFileRequest(DownloadSession& session);
     void removeSession(int connection_socket_fd);
     void postReadResult(DownloadDiskReadResult disk_read_result);
+    /// @brief Schedule a disk read for the current download position.
+    /// @note 读盘进度与发送进度分开维护，避免慢客户端拖住磁盘线程。
     bool submitRead(DownloadSession& session);
+    /// @brief Advance buffered download output as the socket becomes writable.
+    /// @note 一次可写未必能发完整块，剩余字节留给下次事件。
     void flushDownload(int connection_socket_fd);
 public:
     DownloadReactor(int port, DiskPool &disk_pool, AuthMiddleWare &auth_middle_ware, FileService &file_service,DiskOperation &disk_operation);

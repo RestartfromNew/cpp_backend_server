@@ -1,3 +1,5 @@
+# Build the backend and its test targets.
+# 先看依赖查找，再看各可执行目标的源文件列表。隔离测试使用独立的替身头文件路径。
 cmake_minimum_required(VERSION 4.2.3)
 project(cpp_backend_server)
 set(CMAKE_CXX_STANDARD 20)

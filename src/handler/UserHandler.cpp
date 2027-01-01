@@ -127,6 +127,7 @@ HttpResponse UserHandler::VerifyResetEmailCode(const HttpRequest& request) {
 
     try {
         // 保留前导零，非六位数字由共用验证逻辑计入错误次数。
+        // 验证码作为字符串保留前导零。验证后的记录 ID 用于下一次请求，不能写入普通诊断日志。
         const auto verified = userService_.verifyResetCode(email, code->get_ref<const std::string&>());
         switch (verified.status) {
             case VerifyEmailCodeResponse::CodeDoNotMatch:
@@ -197,6 +198,7 @@ HttpResponse UserHandler::ResetPassword(const HttpRequest& request) {
             case ResetPasswordStatus::Success: {
                 // 改密已提交，下线通知失败不能改变本次 HTTP 结果。
                 try {
+                    // 设备列表来自刚提交的事务。这里触发异步投递，不等待客户端确认清除凭据。
                     webSocketPool_.kickoff(result.user_id, result.device_ids);
                 } catch (...) {
                     backend::logging::Logger::write(backend::logging::Level::Error,

@@ -1,3 +1,5 @@
+-- Add one-use tickets and associate refresh credentials with devices.
+-- 已有刷新令牌可能没有设备归属。迁移遇到这种历史记录会要求先处理。
 -- Run as the schema owner, before deploying the new binary. No data is deleted.
 BEGIN;
 CREATE TABLE IF NOT EXISTS app.login_tickets (

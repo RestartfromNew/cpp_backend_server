@@ -1,3 +1,5 @@
+# Exercise the password login endpoint with bounded concurrency.
+# 这里只测到签发登录票据，不能用结果推断完整设备登录或 WebSocket 吞吐量。
 """Small, bounded closed-loop login test. No device/WS requests, retries or ticket logging."""
 from __future__ import annotations
 

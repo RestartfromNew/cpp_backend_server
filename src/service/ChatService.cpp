@@ -40,6 +40,7 @@ NewTextMessageResult ChatService::newTextMessage(const boost::uuids::uuid& user_
             backend::logging::Logger::write(backend::logging::Level::Warn, "chat", "store_database_error", {{"code", error.code()}, {"attempt", attempt + 1}});
             // Log diagnostic codes, never SQL, token, packet or exception text.
             std::cerr << "[newTextMessage] SQLSTATE=" << error.code() << '\n';
+            // 40001 表示序列化失败，40P01 表示死锁。重新执行整个存储事务才能重新取得一致的上下文。
             const bool transactionRetry = error.code() == "40001" || error.code() == "40P01";
             const bool uuidCollision = error.code() == "23505" &&
                 error.constraint() == std::optional<std::string>{"message_envelopes_pkey"};

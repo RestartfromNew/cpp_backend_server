@@ -22,6 +22,7 @@ UploadHeaderResult reject(int status, const char* code) {
 }
 }
 
+// 先确认通用 HTTP 头是否完整，再处理上传专用字段。请求头结束位置也是正文起点。
 UploadHeaderResult UploadHttpParser::parse(std::string_view input) {
     auto result = HttpRequestHeadParser::parse(input);
     if (result.status == UploadHeaderStatus::Error) {

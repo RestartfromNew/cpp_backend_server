@@ -620,6 +620,7 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
             return;
         }
 
+        // 单端就绪只表示该设备已完成媒体准备。由 Pool 汇总双方状态，再决定等待或广播。
         case WebsocketRouter::CallConnected: {
             Task task=[this,payload=std::move(payload),
                 authResult,session_user_id,session_device_id,reply,connectedCall]()mutable {
@@ -693,6 +694,7 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
             return;
         }
 
+        // 撤回产生的新信封同时服务在线通知与离线补拉。发送目标来自仓库返回的投递记录。
         case WebsocketRouter::DeleteMessage: {
             using namespace backend::logging;
             Task task = [this, payload = std::move(payload), userId, authResult, revokeId,
@@ -748,6 +750,7 @@ void WebSocketDispatcher::dispatch(const boost::uuids::uuid &session_device_id,c
             }
             return;
         }
+        // 按请求解析、会话检查、信封落库和投递四段阅读。数据库结果与推送结果需要分别判断。
         case WebsocketRouter::NewTextMessage: {
             Task task=[this,payload=std::move(payload),header=std::move(header),userId,
                 authResult,session_user_id,session_device_id,reply]()mutable {

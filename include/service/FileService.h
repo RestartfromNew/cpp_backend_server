@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Prepare transfer credentials and coordinate upload state changes.
+ * @note WebSocket 申请授权，上传连接再提交凭据。两条网络路径通过上传记录关联。
+ */
 //
 // Created by yangb on 2026/11/11.
 //

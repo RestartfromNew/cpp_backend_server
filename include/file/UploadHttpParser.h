@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Interpret upload request headers before streaming the body.
+ * @note 这里只解析上传协议的请求头，大文件正文继续由 UploadReactor 分块处理。
+ */
 #pragma once
 
 #include "http/HttpRequestHeadParser.h"

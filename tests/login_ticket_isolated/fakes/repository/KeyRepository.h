@@ -1,3 +1,7 @@
+/** @file
+ * @brief Simulate registration inside a login transaction.
+ * @note 检查新设备登记与票据消费能否一起回滚。
+ */
 #pragma once
 #include "databases/DatabasePool.h"
 #include <boost/uuid/uuid.hpp>

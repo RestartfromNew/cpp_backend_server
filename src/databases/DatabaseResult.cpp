@@ -60,6 +60,7 @@ bool DatabaseResult::isNull(
     ) != 0;
 }
 
+// 读取视图依赖 PGresult 的寿命。返回领域对象之前，先把需长期保存的数据复制出来。
 std::string_view DatabaseResult::value(
     std::size_t row,
     std::size_t column

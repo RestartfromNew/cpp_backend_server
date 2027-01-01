@@ -88,6 +88,7 @@ bool KeyService::uploadOneTimePrekeys(
 }
 
 
+// 领取会消耗库存。排查数量时使用库存查询接口，避免用真实领取请求反复试探。
 PrekeyClaimResult KeyService::getOneTimePrekey(
     const boost::uuids::uuid& my_id, const boost::uuids::uuid& friend_id,
     const boost::uuids::uuid& device_id) {

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Run queued filesystem work outside network event loops.
+ * @note 网络线程只投递任务。处理磁盘结果前检查原会话是否仍存在。
+ */
 //
 // Created by yangb on 2026/11/3.
 //

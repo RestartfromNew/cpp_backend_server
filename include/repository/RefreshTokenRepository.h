@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Persist device-bound refresh credentials and rotate them transactionally.
+ * @note 令牌原值只交给客户端。看 revoked_at 判断撤销，看 expires_at 判断过期，清理任务只负责回收历史记录。
+ */
 //
 // Created by yangb on 2026/9/16.
 //
@@ -45,6 +50,8 @@ class RefreshTokenRepository {
     void revokeRefreshToken(const std::string &refreshToken_hash);
     //删
     void deleteRefreshToken(const std::string &refreshToken_hash);
+    /// @brief Replace an eligible token while preserving the original expiry.
+    /// @note 更新旧记录成功才能写入新记录，轮换不能借机延长原到期时间。
     bool rotate(const std::string& oldTokenHash,const std::string& newTokenHash);
     std::size_t deleteExpiredBefore(TimePoint cutoff);
  

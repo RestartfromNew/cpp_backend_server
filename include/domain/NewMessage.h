@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Describe one encrypted delivery requested by the sender.
+ * @note 同一消息可以发给多个设备，每个收件设备有自己的密文和投递记录。
+ */
 #ifndef CPP_BACKEND_SERVER_NEWMESSAGE_H
 #define CPP_BACKEND_SERVER_NEWMESSAGE_H
 #include <boost/uuid/uuid.hpp>

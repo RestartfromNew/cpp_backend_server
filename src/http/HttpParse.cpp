@@ -20,6 +20,7 @@ bool isAvatarUpload(const HttpRequest& request) {
 }
 }
 
+// consumed 记录这一轮可以丢弃的字节。下一轮从保留下来的输入和当前解析状态继续。
 ParseResult HttpParse::parse(std::string_view buffer) {
     std::size_t consumed = 0;
 

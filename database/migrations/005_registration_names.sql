@@ -1,3 +1,5 @@
+-- Apply registration rules to usernames and display names.
+-- 用户名用于唯一识别，展示名用于界面显示，两者的约束要分别看。
 BEGIN;
 
 -- Preserve existing usernames and their uniqueness. The application lowercases new registrations.

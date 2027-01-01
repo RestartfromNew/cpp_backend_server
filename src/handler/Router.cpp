@@ -38,6 +38,7 @@ HttpResponse Router::route(const HttpRequest& request) const
     return protected_route(request);
 }
 
+// 受保护路由的用户 ID 由认证层解析，业务请求体里的目标用户可能是另一个人。
 HttpResponse Router::protected_route(const HttpRequest& request) const {
     backend::logging::Scope operationLog{"Router", "protected_route"};
     for (const auto& route : protected_routes_) {

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Check deferred validation and rejected task submissions.
+ * @note 验证任务延迟执行后仍使用正确身份，入队失败应走明确的错误路径。
+ */
 #include "websocket/WebSocketDispatcher.h"
 #include "service/ServiceThreadPool.h"
 #include <thread>

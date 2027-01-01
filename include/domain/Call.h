@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Define live call state, participant devices and persisted call summaries.
+ * @note 从 CallRecord 看内存状态，从 CallEndRecord 看落库快照。响铃、媒体接通和结束是三个不同时间点。
+ */
 //
 // Created by yangb on 2026/12/7.
 //
@@ -25,7 +30,7 @@ struct CallEndRecord {
     std::optional<std::chrono::system_clock::time_point> connected_at;
     std::chrono::system_clock::time_point ended_at{};
     std::chrono::seconds duration{0};
-    std::string end_reason; // cancelled / refused / hangup
+    std::string end_reason; // cancelled / refused / hangup / timeout / probe_timeout
 };
 
 enum class  CallState {
@@ -63,20 +68,21 @@ struct CallRecord {
     CallState call_state;
     std::uint64_t caller_report_seq = 0;
     std::uint64_t receiver_report_seq = 0;
+    // 两侧 report_seq 各自递增；prod_id 对应服务器本轮发出的探测。
     std::uint64_t prod_id=0;
     unsigned int detection_misses = 0;
     boost::uuids::uuid detection_target_device_id{};
     //signaling表示用户的websocket连接是否在
     bool caller_signaling=false;
     bool receiver_signaling=false;
-    //在断线恢复中使用这个字段
+    // reconnect 区分首次协商和断线后的再次协商，两者都可以处于 Connecting。
     bool reconnect=false;
-    //在断线恢复中也使用这两个字段
+    // connected 表示媒体就绪。进入恢复流程后双方都要重新上报。
     bool caller_connected = false;
     bool receiver_connected = false;
     std::vector<CallReceiverDevice> receiver_devices; // 查询结果，随后交给Pool管理。
     std::chrono::steady_clock::time_point ring_deadline;
-    // 尚未接通时为空；媒体连接成功后设置。
+    // 响铃从邀请开始计时；connected_at 在双方首次就绪时设置，重连沿用原值。
     std::chrono::steady_clock::time_point ringing_start_time;
     std::optional<std::chrono::steady_clock::time_point> connected_at;
     std::optional<std::chrono::steady_clock::time_point> reconnect_time_end;

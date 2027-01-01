@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Persist device key material and claim one-time prekeys.
+ * @note 一次性预密钥按目标设备领取。并发请求必须在同一事务里选中并更新密钥状态。
+ */
 //
 // Created by yangb on 2026/10/7.
 //
@@ -32,6 +37,8 @@ public:
     std::string signed_prekey_id,std::string signed_prekey_public_hex,std::string signed_prekey_signature_hex);
     bool createNewOnetimeKey(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid &device_id,std::unordered_map<int,std::string> prekey_record);
+    /// @brief Claim an available prekey for the target device under a row lock.
+    /// @note 并发领取时跳过其他事务锁定的行，避免把同一把一次性公钥分给两个请求。
     PrekeyClaimResult getOneTimeKey(const boost::uuids::uuid& my_id,
         const boost::uuids::uuid& friend_id, const boost::uuids::uuid& device_id);
     std::optional<DeviceKeyBundle> getDeviceKeyBundle(const boost::uuids::uuid &friend_id,const boost::uuids::uuid &my_id,const boost::uuids::uuid &device_id);

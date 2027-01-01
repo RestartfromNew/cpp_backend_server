@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Describe the public signed prekey material published by a device.
+ * @note 长期身份公钥、签名预密钥和一次性预密钥各有生命周期，查库存时单独看一次性密钥。
+ */
 //
 // Created by yangb on 2026/10/7.
 //

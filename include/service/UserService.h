@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Coordinate profile, friendship, device and password operations.
+ * @note 负责业务判断和密码校验。改密成功带回用户和设备 ID，由 Handler 在提交后通知网络层。
+ */
 //
 // Created by yangb on 2026/9/2.
 //
@@ -69,6 +74,8 @@ public:
     std::variant<bool,UserServiceErrorCode> revokeUserDevice(const boost::uuids::uuid& my_uuid,const boost::uuids::uuid& device_id,const std::string &password);
     std::variant<bool,UserServiceErrorCode> verifyUserDevice(const boost::uuids::uuid& my_uuid,const boost::uuids::uuid& device_id);
 
+    /// @brief Store an avatar and notify listeners about the new association.
+    /// @note 头像更新后的通知通过 main 注入。沿回调查好友推送，沿 getOwnAvatar 查本账号同步。
     std::variant<boost::uuids::uuid, AvatarErrorCode> uploadAvatar(const boost::uuids::uuid& my_uuid,const std::string_view jpeg_bytes);
     // 在启动 HTTP 和 WebSocket 工作线程之前配置。
     void setAvatarChangedHandler(AvatarChanged handler);
@@ -80,6 +87,8 @@ public:
     // nullopt表示账号/设备不可用；0表示设备合法但没有available预密钥。
     std::optional<std::uint64_t> getPrekeyNumber(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& device_id);
+    /// @brief Reject password reuse and pass committed account and device identifiers to the handler.
+    /// @note 带盐哈希不能重新生成后直接比较。先验证旧哈希，再写入新哈希并让事务复核旧值。
     ResetPasswordResult resetPassword(const boost::uuids::uuid& verification_id, const std::string& password);
 
 private:

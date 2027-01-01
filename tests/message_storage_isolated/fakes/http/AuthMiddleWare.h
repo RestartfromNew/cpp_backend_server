@@ -1,3 +1,7 @@
+/** @file
+ * @brief Supply simulated authentication outcomes.
+ * @note 让测试独立控制请求身份和会话身份。
+ */
 #pragma once
 #include <variant>
 #include "boost/uuid/uuid.hpp"

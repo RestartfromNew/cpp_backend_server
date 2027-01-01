@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Test concurrent HTTP workers and shutdown with incomplete requests.
+ * @note 停机时可能仍有客户端未发完请求头，测试要覆盖阻塞中的连接。
+ */
 #include "server/ThreadPool.h"
 #include "Auth/AccessTokenService.h"
 #include "http/AuthMiddleWare.h"

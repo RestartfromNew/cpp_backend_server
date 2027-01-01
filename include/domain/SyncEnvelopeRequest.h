@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Track the last durable sequence for each peer device.
+ * @note 每个对端设备独立推进游标。实时推送可能先到，先保存完整数据再推进同步位置。
+ */
 //
 // Created by yangb on 2026/10/13.
 //

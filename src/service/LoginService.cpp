@@ -28,6 +28,7 @@ LoginServiceResult LoginService::loginByEmail(const std::string &email, const st
     //验证是否是激活状态
     if (!password_login_record->is_active)
         return LoginServiceResult{LoginError::NotActiveUser};
+    // 业务层已校验明文密码。把当时读取的哈希传下去，是为了识别期间发生的并发改密。
     auto ticket = tickets_.issue(password_login_record->id, password_login_record->password_hash);
     if (!ticket) return LoginServiceResult{LoginError::NotActiveUser};
     backend::logging::Logger::write(backend::logging::Level::Info, "login", "ticket_issued");

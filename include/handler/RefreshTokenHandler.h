@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exchange a valid refresh credential for a fresh access token.
+ * @note 旧令牌被撤销后刷新会失败，排查时同时看令牌记录与绑定设备的状态。
+ */
 //
 // Created by yangb on 2026/9/17.
 //

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Collect installation proof and channel registration input.
+ * @note 请求里的 secret 只用于校验安装身份，发布缓存时使用数据库确认的绑定。
+ */
 #pragma once
 #include "domain/ApnsBinding.h"
 

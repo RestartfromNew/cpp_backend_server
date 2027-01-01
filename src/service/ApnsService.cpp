@@ -154,9 +154,7 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
 
     try {
         const auto before_write = [&](const std::optional<BindingRecord>& previous, bool ownership_changed) {
-            // TODO(APNS-REDIS-PAUSE): 第一步，告诉其他进程“这条绑定正在修改，先别拿它发推送”。
-            // 要开发：生成本次操作的编号operation_id，在Redis记录暂停状态updating及这个编号。
-            //保存旧设备的信息
+            // 用本次操作编号暂停整个安装的推送。保存旧设备，提交后才能清理旧索引。
             previous_binding = previous;
             if (!redis_client_.setIfAbsent(flagKey, operation_id)) {
                 throw std::runtime_error("Binding is already being updated");
@@ -223,6 +221,7 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
             // 此时repository_.bindToken已经成功返回，数据库已提交。
             //如果之前的绑定设备不是更新后的设备，就要删除这条映射
 
+            // 设备归属变化时，同一绑定键仍可能留在旧设备的 Set 里。先清理旧反向索引再发布新归属。
             if (previous_binding &&previous_binding->device_id != write.binding.device_id) {
                 const auto& old = *previous_binding;
                 const std::string environment =old.environment == Environment::sandbox? "sandbox" : "production";
@@ -252,7 +251,7 @@ ApnsBindingResult ApnsService::bindIOSToken(const ApnsBindingRequest& request) {
                  {"revision", write.binding.revision}, {"operation_id", operation_id}});
         }
         // TODO(APNS-REDIS-RETRY/OUTBOX): 提交后缓存失败需要持久化待办和后台恢复。
-        // TODO(APNS-REDIS-INDEX): 以后接入用户/设备查询索引；redis_synced目前只代表受影响Hash及暂停处理成功。
+        // 绑定 Hash 与设备 Set 分步更新，解除暂停前需完成两者；这里没有按用户建立索引。
         // TTL到期后缓存缺失应查权威数据库，不能把“没有缓存”当成“没有绑定”。
         return result;
     } catch (...) {
@@ -298,6 +297,7 @@ void ApnsService::pushApnsAlert(const std::string& device_id) {
     boost::uuids::uuid target_device;
     target_device = boost::uuids::string_generator{}(device_id);
     const std::string device_key = "push:device:" + boost::uuids::to_string(target_device) + ":alert";
+    // Set 回答设备有哪些绑定键，Hash 才包含令牌和环境。两个键的过期时间可能不同。
     auto binding_keys = redis_client_.getSet(device_key);
     bool queried_database = false;
     if (binding_keys.empty()) {

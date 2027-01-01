@@ -1,0 +1,13 @@
+# Schedule the cleanup service in local server time.
+# Persistent 允许恢复后补触发错过的日历任务。实际删除数量看对应 service 的日志。
+[Unit]
+Description=Daily refresh token cleanup
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+AccuracySec=1min
+Unit=cleanup_refresh_token.service
+
+[Install]
+WantedBy=timers.target

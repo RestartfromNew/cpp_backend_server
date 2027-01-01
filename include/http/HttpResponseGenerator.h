@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Serialize HTTP response metadata and body into wire bytes.
+ * @note 检查客户端解析异常时先看状态行、头和正文之间的分隔以及长度。
+ */
 //
 // Created by yangb on 2026/9/9.
 //

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Coordinate message delivery, synchronization and acknowledgment.
+ * @note 在线投递与离线拉取共用信封。先确认数据库结果，之后再由 Dispatcher 安排推送。
+ */
 #ifndef CPP_BACKEND_SERVER_CHATSERVICE_H
 #define CPP_BACKEND_SERVER_CHATSERVICE_H
 #include "repository/EnvelopeRepository.h"
@@ -21,6 +26,8 @@ class ChatService {
 public:
     explicit ChatService(EnvelopeRepository& envelopeRepository);
     void printId(std::string id, std::string message);
+    /// @brief Validate a delivery and retry selected transient database failures.
+    /// @note 冲突、重复和新建需要区分。仅可重试的数据库异常进入下一轮，重试沿用原请求。
     NewTextMessageResult newTextMessage(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& sender_device_id,
         const NewTextMessageRequest& request);

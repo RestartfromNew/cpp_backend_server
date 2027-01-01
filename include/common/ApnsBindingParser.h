@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Decode cached APNs hash fields into a binding snapshot.
+ * @note Redis 字段是字符串。解析成功后还要检查设备、渠道、绑定状态和更新标记。
+ */
 #pragma once
 #include "domain/ApnsBinding.h"
 #include <boost/uuid/string_generator.hpp>

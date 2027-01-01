@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Route authenticated WebSocket messages to business tasks and callbacks.
+ * @note 从 type 找 switch 分支，再跟踪解析、业务任务和 reply。调用 Pool 的回调在 Worker 中传入。
+ */
 //
 // Created by yangb on 2026/9/30.
 //
@@ -132,6 +137,8 @@ class WebSocketDispatcher {
         const boost::uuids::uuid&, const boost::uuids::uuid&, const std::uint64_t&, std::optional<std::uint64_t>, bool)>;
     using EndCall = std::function<bool(const boost::uuids::uuid&,const boost::uuids::uuid&,const boost::uuids::uuid&)>;
     explicit WebSocketDispatcher(ServiceThreadPool &threadPool,AuthMiddleWare &AuthMiddleWare,SessionIdentityService &sessionIdentityService, AvatarUpload avatarUpload = {}, AlertPush alertPush = {});
+    /// @brief Route a frame using the identity and callbacks supplied by its worker.
+    /// @note 排查请求先找对应 case，再沿任务捕获的回调回到 Worker 或 Pool。业务线程不能直接操作会话表。
     void dispatch(const boost::uuids::uuid &session_device_id,const boost::uuids::uuid &session_user_id,nlohmann::json frame,Reply reply, CreateCall createCall = {}, AnswerCall answerCall = {}, EndCall endCall = {}, HandshakeCall handshakeCall = {}, SignalCall signalCall = {}, ConnectedCall connectedCall = {}, ReportMediaState reportMediaState = {}, QueryCallState queryCallState = {});
 private:
     std::optional<ParsedCallConnected> parseCallConnected(const nlohmann::json& payload,
@@ -140,8 +147,12 @@ private:
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallHandshake> parseCallHandshake(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
+    /// @brief Decode a state query from a returning participant.
+    /// @note 查询旨在确认能否继续原通话，无需再发接听请求。
     std::optional<ParsedCallState> parseCallState(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
+    /// @brief Parse a participant’s media report and its ordering information.
+    /// @note 区分客户端主动报告的序号和服务端发起的探测编号。
     std::optional<ParsedCallMediaState> parseCallMediaState(const nlohmann::json& payload,
         const boost::uuids::uuid& sender_id, const Reply& reply) const;
     std::optional<ParsedCallEnd> parseCallEnd(const nlohmann::json& payload,
@@ -150,12 +161,18 @@ private:
         const boost::uuids::uuid& receiver_id, const Reply& reply) const;
     std::optional<ParsedCallRequest> parseCallRequest(const nlohmann::json& payload,
         const boost::uuids::uuid& caller_id, const Reply& reply) const;
+    /// @brief Extract the target message for a recall operation.
+    /// @note 目标消息 ID 指向原消息，撤回事件由数据库另行分配 ID。
     std::optional<ParsedDeleteMessage> parseDeleteMessage(const nlohmann::json& payload, const Reply& reply) const;
+    /// @brief Decode an encrypted delivery request and report malformed input to the caller.
+    /// @note 解析失败已通过 reply 回应。后续仍要在存储事务里检查收发权限。
     std::optional<ParsedNewMessage> parseNewMessage(const nlohmann::json& payload,const Reply& reply) const;
     std::optional<SyncEnvelopeRequest> parseSyncEnvelope(
         const nlohmann::json& payload, const Reply& reply) const;
     std::optional<AckEnvelopeRequest> parseAckEnvelope(
         const nlohmann::json& payload, const Reply& reply) const;
+    /// @brief Compare request credentials and device identity with the active session.
+    /// @note 握手成功后仍需核对本次请求，避免在已有连接上冒用其他账号或设备。
     bool validateSessionRequest(const AuthResult& authResult,const boost::uuids::uuid& session_user_id,
     const boost::uuids::uuid& session_device_id,const nlohmann::json& payload,const Reply& reply) const;
 

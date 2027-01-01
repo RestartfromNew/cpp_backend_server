@@ -400,6 +400,7 @@ bool DownloadReactor::submitOpenFileRequest(DownloadSession& session) {
     }
     return accepted;
 }
+// 磁盘线程把结果交回事件循环，后续查找会话和推进网络输出由下载线程负责。
 void DownloadReactor::postReadResult(DownloadDiskReadResult disk_read_result) {
     {
         std::lock_guard<std::mutex> lock(mutex_);

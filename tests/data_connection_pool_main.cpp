@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exercise concurrent connection checkout and return.
+ * @note 同时放行工作线程制造竞争，退出租约前停止统计该连接的占用。
+ */
 //
 // Created by yangb on 2026/9/22.
 //

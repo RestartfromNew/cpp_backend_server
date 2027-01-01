@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Authenticate bearer credentials at the request boundary.
+ * @note 身份认证通过后，还要按业务检查设备归属、会话身份和目标资源权限。
+ */
 //
 // Created by yangb on 2026/9/17.
 //

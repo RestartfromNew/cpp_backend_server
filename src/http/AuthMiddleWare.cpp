@@ -31,6 +31,7 @@ AuthResult AuthMiddleWare::authenticate(const HttpRequest &request)const{
     const boost::uuids::uuid authId=std::get<AuthIdentity>(access_token_result).userId;
     return AuthResult{authId};
 }
+// 这条入口接收已提取的认证字段，跟踪 WebSocket 请求时从这里继续查到 AccessTokenService。
 AuthResult AuthMiddleWare::authenticate(const std::string& authorization) const {
     backend::logging::Scope operationLog{"AuthMiddleWare", "authenticate"};
     const std::string prefix = "Bearer ";

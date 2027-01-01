@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Represent HTTP status, headers and response content.
+ * @note 业务错误用稳定的错误码表达，最终写入网络前再序列化。
+ */
 //
 // Created by yangb on 2026/9/9.
 //

@@ -59,6 +59,7 @@ WebSocketHandleResult WebSocketMessageHandler::handleReadable(
     }
 }
 
+// 协议控制帧与业务帧共用一个连接，但控制帧不进入业务任务池。
 bool WebSocketMessageHandler::handleFrame(
     WebSocketSession& session,
     Frame&& frame,

@@ -1,0 +1,16 @@
+# Run one noninteractive PostgreSQL cleanup batch.
+# User 指定 Linux 进程身份，-U 指定数据库角色。连接失败先核对该系统用户的 .pgpass 权限。
+[Unit]
+Description=Cleanup expired refresh tokens
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=backend_maintenance
+
+ExecStart=/usr/bin/psql -X -w -h 127.0.0.1 -U backend_manager -d backend_test -v ON_ERROR_STOP=1 -f /opt/backend/maintenance/cleanup_refresh_token.sql
+
+TimeoutStartSec=60
+
+StandardOutput=journal
+StandardError=journal

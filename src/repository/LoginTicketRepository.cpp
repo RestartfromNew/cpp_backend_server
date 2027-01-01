@@ -64,6 +64,7 @@ LoginTicketResult LoginTicketRepository::complete(const std::string& hash,
             targetDevice = *device_id;
         }
         // Recheck wall-clock expiry after acquiring all locks. The row lock makes use single-shot.
+        // 获取锁期间票据可能过期。最后一次带条件的更新决定能否继续写设备及刷新凭据。
         auto consumed = lease.connection().execute(R"(
             UPDATE app.login_tickets SET consumed_at = clock_timestamp()
             WHERE ticket_hash = $1::text AND consumed_at IS NULL

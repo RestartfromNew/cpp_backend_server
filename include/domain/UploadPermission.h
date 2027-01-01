@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Define the handoff from upload authorization to a claimed transfer.
+ * @note 申请阶段取得上传凭据，上传阶段再认领任务。附件 ID 与一次上传的凭据用途不同。
+ */
 #pragma once
 
 #include <array>

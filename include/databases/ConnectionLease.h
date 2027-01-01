@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Return a borrowed PostgreSQL connection at scope exit.
+ * @note 同一事务的所有 SQL 都用这份租约。提前返回和异常退出也会触发析构归还。
+ */
 //
 // Created by yangb on 2026/9/22.
 //

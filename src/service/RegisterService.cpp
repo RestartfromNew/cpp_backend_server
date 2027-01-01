@@ -22,6 +22,7 @@ RegisterService::RegisterService(UserRepository& repository, EmailVerificationSe
     : userRepository_(repository), emailVerificationService_(emailVerificationService) {}
 
 //默认再handler中已经进行过去掉前后空格，email已经全部转换为小写
+// 输入校验可以提前失败。并发注册下最终是否可用由事务和数据库唯一约束决定。
 RegisterResult RegisterService::RegisterUserByEmail( const std::string &email,const std::string & password,  const std::string  &display_name,const std::string &username,const std::string &code) {
     backend::logging::Scope operationLog{"RegisterService", "RegisterUserByEmail"};
     if (!checkEmail(email))

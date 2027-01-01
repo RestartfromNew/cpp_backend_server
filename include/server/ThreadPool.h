@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Dispatch incoming connections to HTTP workers.
+ * @note 这里处理接入的 TCP 连接。WebSocket 升级后转给专用 Worker，业务任务另有 ServiceThreadPool。
+ */
 #pragma once
 #include <condition_variable>
 #include <functional>
@@ -29,6 +34,8 @@ public:
     void close(); // Owner thread only, after running() returns; repeatable.
     bool is_Running();
 private:
+    /// @brief Handle queued HTTP connections and hand upgrades to the WebSocket pool.
+    /// @note 普通请求由 HTTP 层处理，协议升级后同一连接的后续事件由 WebSocket Worker 接管。
     void worker(std::size_t index);
     std::queue<UniqueFd> task_queue;
     std::vector<std::thread> threads;

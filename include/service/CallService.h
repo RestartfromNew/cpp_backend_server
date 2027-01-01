@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Validate call operations before accessing call history and routing data.
+ * @note 通话开始时查被叫设备，结束时保存快照。WebSocketPool 管理的是这两次落库之间的实时状态。
+ */
 //
 // Created by yangb on 2026/11/25.
 //

@@ -6,6 +6,7 @@
 #include "service/SessionIdentityService.h"
 #include <stdexcept>
 SessionIdentityService::SessionIdentityService(UserRepository &userRepository):user_repository_(userRepository){}
+// 把数据库中的设备关系映射到会话状态。令牌有效仍可能遇到设备被撤销或归属变化。
 IdentityState SessionIdentityService::verifySessionIdentity(const boost::uuids::uuid& user_id, const boost::uuids::uuid& device_id) {
     backend::logging::Scope operationLog{"SessionIdentityService", "verifySessionIdentity"};
     try {

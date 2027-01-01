@@ -1,3 +1,7 @@
+/** @file
+ * @brief Simulate envelope persistence and transactional behavior.
+ * @note 按查询路径返回模拟记录，不执行 PostgreSQL 查询计划。
+ */
 #pragma once
 #include "databases/DatabaseError.h"
 #include <span>

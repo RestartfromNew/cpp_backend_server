@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Submit a real verification email using deployment settings.
+ * @note 运行会真实发信并占用冷却窗口，只使用测试邮箱。
+ */
 #include "service/EmailVerificationService.h"
 #include "databases/ConnectionLease.h"
 #include "databases/DatabaseError.h"

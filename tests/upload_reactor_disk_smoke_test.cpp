@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exercise upload processing with disk operations.
+ * @note 排查失败时分别检查 HTTP 应答、临时文件和写盘结果。
+ */
 #include "file/UploadReactor.h"
 
 #include <charconv>

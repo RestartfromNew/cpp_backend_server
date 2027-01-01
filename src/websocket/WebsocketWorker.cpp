@@ -292,6 +292,7 @@ void WebsocketWorker::transferSession(PendingWebsocket session) {
     }
     wakeup();
 }
+// 先保护任务队列，再在锁外唤醒。eventfd 的计数可合并，实际执行内容以队列为准。
 void WebsocketWorker::transferTask(Task task) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -865,6 +866,7 @@ std::future<void> WebsocketWorker::revokeDeviceConnections(
     });
     return future;
 }
+// 密码重置发送 4002，设备撤销发送 4001。关闭期限由周期扫描检查，慢连接可能晚于期限才被清理。
 void WebsocketWorker::enqueueKickoff(int fd,std::uint64_t session_id,const boost::uuids::uuid& device_id) {
     transferTask([this, fd, session_id, device_id] {
         const auto it = websocket_sessions_map.find(fd);

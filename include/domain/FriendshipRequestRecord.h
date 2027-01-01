@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Carry persisted friendship requests to the response layer.
+ * @note 申请 ID 用于处理具体申请，用户 ID 用于识别申请人和接收人。
+ */
 //
 // Created by yangb on 2026/10/2.
 //

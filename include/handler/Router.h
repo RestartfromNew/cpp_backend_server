@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Select public or authenticated HTTP handlers by method and path.
+ * @note 先到 main 找路由注册，再看是否经过认证。受保护接口从认证结果取得用户身份。
+ */
 //
 // Created by yangb on 2026/9/8.
 //
@@ -17,15 +22,15 @@
 class Router {
 public:
     Router(const AuthMiddleWare &authMiddleWare);
-    //给类型为：参数为HttpRequest&，返回值为void的可调用对象取一个名字Handler,每一个Handler handler的可调用对象都满足void(const HttpRequest&);的形式
+    // 两类回调都返回 HTTP 响应；受保护的版本还接收认证得到的账号 ID。
     using Handler =std::function<HttpResponse(const HttpRequest&)>;
     using Protected_Handler=std::function<HttpResponse(const HttpRequest&,const boost::uuids::uuid&)>;
     void addRoute(HttpMethod method,std::string path,Handler handler);
     void addProtectedRoute(HttpMethod method,std::string path,Protected_Handler handler);
     /**
-     * 查找并执行匹配的 Handler。
+     * @brief Match public routes first, then try the authenticated route table.
      *
-     * @return 找到路由时返回 true，否则返回 false。
+     * @return The handler response or an HTTP routing or authentication error.
      */
     [[nodiscard]]
     HttpResponse route(const HttpRequest& request) const;

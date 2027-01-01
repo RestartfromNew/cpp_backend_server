@@ -24,6 +24,7 @@ std::string RefreshTokenService::generateRefreshToken() {
 std::variant<RefreshTokenStatus,std::string> RefreshTokenService::validate(const std::string& refreshToken_origin) {
     backend::logging::Scope operationLog{"RefreshTokenService", "validate"};
     std::string refreshToken_old_hash=RefreshTokenHash(refreshToken_origin);
+    // 这里用摘要定位令牌。改密只写 revoked_at，因此找到记录仍要检查撤销时间。
     auto record=refreshTokenRepository_.getRefreshTokenRecord(refreshToken_old_hash);
     if (record==std::nullopt)
         return Invalid;

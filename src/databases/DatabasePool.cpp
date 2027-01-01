@@ -100,6 +100,7 @@ void DatabasePool::startMaintenanceThread() {
 std::unique_ptr<DatabaseConnection> DatabasePool::getConnection() {
     backend::logging::Scope operationLog{"DatabasePool", "getConnection"};
     std::unique_lock<std::mutex> lock{mutex_};
+    // 等待时释放互斥锁，允许持有者归还连接。被唤醒后还要区分有空闲连接、能扩容和正在停机。
     const bool ready = cv_.wait_for(lock,std::chrono::milliseconds{config_.acquire_time},[this] {
         return !is_running|| !idle_queue.empty()|| total_connections_ < config_.max_connections;
     });

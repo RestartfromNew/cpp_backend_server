@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Coordinate upload authorization, streaming writes and final verification.
+ * @note 从网络收到最后一个字节后还要等磁盘任务完成，再核对大小与摘要并更新数据库。
+ */
 //
 // Created by yangb on 2026/11/3.
 //
@@ -74,8 +79,12 @@ private:
     bool submitVerificationRequest(WriteTaskIdentity identity, const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& upload_id, const std::string& upload_token, std::uint64_t content_length);
     void handleVerificationResult(int connection_socket_fd, VerifyPermissionResult result);
+    /// @brief Apply queued verification results on the upload event loop.
+    /// @note 异步结果回到网络线程后再更新会话，断开的连接可能已经被回收。
     void drainVerificationResults();
     bool watchBody(int fd, bool enabled);
+    /// @brief Check the received body against the declared upload metadata.
+    /// @note 客户端传完数据后，还需要核对授权时约定的大小和摘要。
     void verifyReceivedBody(int fd, UploadSession& session, bool timed_out);
     void failClaim(const boost::uuids::uuid& id, const std::string& code) noexcept;
     void notifyVerification(VerificationCompletion completion);
@@ -91,6 +100,8 @@ public:
     void settleStoppedUploads(); // 停止 Reactor 并排空线程池后调用。
     bool createFile(UploadSession& session);
     void pushWrite();
+    /// @brief Submit a block for asynchronous disk output.
+    /// @note 任务必须带原会话身份，写盘完成时不能假定 fd 仍属于同一上传。
     bool submitWrite(UploadSession& session);
 
 

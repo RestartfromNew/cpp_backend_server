@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Translate account HTTP requests into service calls and responses.
+ * @note 这里负责 JSON、状态码和提交后的通知。密码重置返回给 Pool 的设备列表只供服务器内部使用。
+ */
 //
 // Created by yangb on 2026/9/8.
 //
@@ -53,13 +58,21 @@ public:
     HttpResponse uploadAvatar(const HttpRequest& request,const boost::uuids::uuid& my_uuid);
     HttpResponse register_installation_id(const HttpRequest& request);
     HttpResponse get_avatar(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
+    /// @brief Parse an installation-bound push token for the authenticated account.
+    /// @note 用户身份来自已认证请求，安装凭据和设备归属还需要在后续链路中复核。
     HttpResponse bindingIOStoken(const HttpRequest& request, const boost::uuids::uuid& my_uuid);
     HttpResponse getResetEmailCode(const HttpRequest& request);
+    /// @brief Exchange an email code for a verified record identifier.
+    /// @note 成功响应只用于下一步重置密码，不能当作登录凭据。
     HttpResponse VerifyResetEmailCode(const HttpRequest& request);
+    /// @brief Redeem a verification ID and request sign-out after a successful password reset.
+    /// @note 数据库成功后才调用 Pool。下线任务投递失败需要单独记录，客户端仍收到改密成功。
     HttpResponse ResetPassword(const HttpRequest& request);
 
 
 private:
+    /// @brief Share email input validation across registration and recovery.
+    /// @note 重置入口对未注册和冷却中的邮箱也返回统一提示，HTTP 成功不证明邮件送达。
     HttpResponse requestEmailCode(const HttpRequest& request, EmailCodeType type);
     std::string toLower(std::string str);
     std::string conversionInput(const std::string &input);

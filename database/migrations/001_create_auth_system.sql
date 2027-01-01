@@ -1,3 +1,5 @@
+-- Initialize the account schema using the supplied owner role.
+-- 这是初始版本，后续业务表和列需要结合迁移历史及实际数据库结构核对。
 BEGIN;
 
 SET LOCAL ROLE :"owner_role";

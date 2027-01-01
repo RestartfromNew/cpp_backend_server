@@ -1,3 +1,7 @@
+/** @file
+ * @brief Parse fixture identifiers for isolated tests.
+ * @note 只覆盖测试样本所需的 UUID 行为。
+ */
 #pragma once
 #include "uuid.hpp"
 #include <stdexcept>

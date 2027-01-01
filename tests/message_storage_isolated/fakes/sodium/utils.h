@@ -1,3 +1,7 @@
+/** @file
+ * @brief Simulate Base64 decoding for envelope tests.
+ * @note 只覆盖测试输入，真实协议兼容性需要用正式库验证。
+ */
 #pragma once
 #include <cstddef>
 #include <string_view>

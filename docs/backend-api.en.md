@@ -1434,6 +1434,29 @@ After saving a page, advance each sender's cursor to the largest saved incoming 
 
 Synchronization neither sets nor filters by received_at. Repeating cursors may return already acknowledged envelopes; deduplicate by envelope_id. Persist envelopes and cursors reliably, and recover pending ACKs after a crash. ACK success does not advance a server synchronization cursor.
 
+#### Client guidance on message storage and privacy
+
+**Suggested user-facing text**
+
+> **Message storage and privacy**
+>
+> Messages are end-to-end encrypted. Seven days after your device confirms receipt, the server begins removing delivered encrypted copies in batches. This does not delete chats on your device.
+>
+> Chat history is stored primarily on your device. You may be unable to recover it after uninstalling the app, switching devices or clearing local data.
+
+**When to display the notice**
+
+- Show a brief notice once after registration and on the first sign-in on a new device.
+- Before clearing local chats, warn that recovery may be impossible and offer a Cancel option.
+- Keep the full notice under Settings → Chats → Message Storage. Avoid repeating it under each message.
+
+**Client implementation**
+
+1. For both live pushes and offline sync, durably store the envelope and pending acknowledgment before sending `chat.envelopes.ack`. ACK confirms receipt only. Reading, successful decryption and attachment download are separate events.
+2. Each recipient device has its own retention window. Ordinary envelopes, including file messages, become eligible for batch cleanup seven days after the first ACK sets `received_at`. Repeated ACKs do not extend this window. The task preserves unacknowledged copies, the highest `seq` envelope per device pair and revocation events. It leaves attachment files intact. Do not expire local history on this schedule or promise complete erasure on day seven.
+3. Save cursors per sending device and advance them from durably stored sync pages. Allow gaps. Do not reset a cursor on a gap or skip older pages based on live pushes. Both directions share `MAX(seq) + 1` per device pair. If the cursor reached 100 and the server cleared the pair and restarted at 1, `seq > 100` would miss new messages. Keeping the highest sequence prevents this.
+4. After cleanup, repeated ACKs, duplicate detection and recall routing to that device may no longer work for the removed envelope. Do not resend the original message to repair a missing ACK or assume that a successful recall erased every local copy.
+
 ### 18.11 Batch receipt acknowledgment: chat.envelopes.ack
 
 Send after durable local storage. Receipt is neither successful decryption nor a read receipt.

@@ -38,6 +38,7 @@ namespace {
 }
 FileService::FileService(FileRepository& fileRepository) : fileRepository_(fileRepository) {}
 
+// 从 Reactor 传来的上传凭据只用于本次认领。拿到认领结果后再开始创建临时文件。
 std::variant<VerifyPermissionResult, ClaimedUpload> FileService::claimUpload(const boost::uuids::uuid& user_id,
     const boost::uuids::uuid& upload_id, const std::string& upload_token, std::uint64_t content_length) {
     return fileRepository_.claimUpload(user_id, upload_id, hashUploadToken(upload_token), content_length);

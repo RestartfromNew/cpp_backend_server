@@ -1,3 +1,5 @@
+-- Store attachment references alongside each encrypted envelope.
+-- 消息正文加密后服务器仍需识别附件关联，升级时还要保留早期版本的数据。
 BEGIN;
 
 ALTER TABLE app.message_envelopes

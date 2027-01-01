@@ -26,6 +26,7 @@ AccessTokenResult AccessTokenService::verify(const std::string& accessToken) con
             return AccessTokenError::Invalid;
         }
         //verifier是一个验证器对象
+        // 解码只取出声明。必须通过签名、时效和身份检查后，才能使用令牌里的用户 ID。
         auto verifier = jwt::verify()
            .allow_algorithm(jwt::algorithm::hs256{secret_})
            .with_issuer("cpp_backend_server")

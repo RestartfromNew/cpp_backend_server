@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Check password credentials and request a short-lived login ticket.
+ * @note 密码正确后只进入设备确认阶段，正式访问令牌由 LoginTicketService 完成登录时签发。
+ */
 #ifndef CPP_BACKEND_SERVER_LOGINSERVICE_H
 #define CPP_BACKEND_SERVER_LOGINSERVICE_H
 #include "repository/UserRepository.h"
@@ -23,6 +28,8 @@ class LoginService {
 public:
     LoginService(UserRepository& userRepository, LoginTicketService& tickets);
     ~LoginService() = default;
+    /// @brief Verify the password and request a ticket for device completion.
+    /// @note 认证成功仍要选择已有设备验证或新设备注册，客户端此时还拿不到正式访问凭据。
     LoginServiceResult loginByEmail(const std::string& email, const std::string& password);
 private:
     UserRepository& userRepository_;

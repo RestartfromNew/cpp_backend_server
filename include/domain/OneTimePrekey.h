@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Represent a device prekey and the outcome of a claim.
+ * @note 密钥耗尽和设备不可用需要分别处理，补充库存应由持有对应私钥的客户端完成。
+ */
 #ifndef CPP_BACKEND_SERVER_ONETIMEPREKEY_H
 #define CPP_BACKEND_SERVER_ONETIMEPREKEY_H
 

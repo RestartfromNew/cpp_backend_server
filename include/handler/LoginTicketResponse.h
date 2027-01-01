@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Translate device login results into HTTP responses.
+ * @note 只有设备验证或登记成功才能给客户端返回正式令牌，失败时按业务状态映射错误码。
+ */
 #pragma once
 #include "http/HttpResponse.h"
 #include "domain/LoginTicket.h"

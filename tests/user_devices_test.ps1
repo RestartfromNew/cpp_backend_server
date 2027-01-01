@@ -1,4 +1,6 @@
 #requires -Version 5.1
+# Exercise device lookup and session identity checks.
+# 刻意提交不匹配的设备编号，预期收到拒绝。不要把这种拒绝当作测试环境故障。
 <#
 Run from PowerShell:
   .\tests\user_devices_test.ps1
@@ -134,7 +136,7 @@ try {
     $both = Invoke-Api '/user_devices' @{ target_user_id = $UserId; friend_id = $UserId }
     Test-DeviceList $both $UserId $true 'Matching aliases'
 
-    $other = [Guid]::NewGuid().ToString()
+    $other = sudo -u backend_maintenance nano /var/lib/backend_maintenance/.pgpass[Guid]::NewGuid().ToString()
     Test-Error '/user_devices' @{ target_user_id = $UserId; friend_id = $other } 400 'conflicting_target_user_id' 'Conflicting aliases'
     foreach ($invalid in @('invalid-uuid', '00000000-0000-0000-0000-000000000000', 123)) {
         Test-Error '/user_devices' @{ target_user_id = $invalid } 400 'invalid_target_user_id' 'Invalid target'

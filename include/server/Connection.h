@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Own a socket and buffer input and pending output.
+ * @note write 先追加到输出缓冲区。只有 flush 实际推进后，才能判断哪些字节仍待发送。
+ */
 //
 // Created by yangb on 2026/9/7.
 //

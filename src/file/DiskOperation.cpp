@@ -10,6 +10,7 @@
 #include <limits>
 #include <unistd.h>
 DiskOperation::DiskOperation(FileService& file_service) : file_service_(file_service) {}
+// 一次系统调用可能只写入部分数据，排查文件不完整时同时看块内进度和任务偏移。
 DiskWriteResult DiskOperation::writeBlock(const DiskWriteTask& task) {
     DiskWriteResult result{};
     result.identity = task.identity;

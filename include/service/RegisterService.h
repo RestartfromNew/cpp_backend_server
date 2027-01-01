@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Validate registration fields and create a password account.
+ * @note 先校验输入与邮箱验证码，创建账号时还会在数据库事务中复核验证码。
+ */
 //
 // Created by yangb on 2026/9/14.
 //

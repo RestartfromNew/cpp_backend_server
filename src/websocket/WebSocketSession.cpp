@@ -176,6 +176,7 @@ FrameParseResult WebSocketSession::FrameParse(std::string_view bytes) {
     }
 }
 
+// 同一编码入口处理业务文本、心跳和关闭帧。客户端按 opcode 解释负载。
 std::vector<std::uint8_t> WebSocketSession::FrameEncoder(const Frame& frame) {
     std::vector<std::uint8_t> encoded;
     const std::uint64_t payloadSize = frame.payload.size();

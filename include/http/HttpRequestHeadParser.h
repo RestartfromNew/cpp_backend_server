@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Parse the HTTP request line and header section.
+ * @note 先找到请求头边界，保留同一次读取中已经到达的正文。
+ */
 #pragma once
 
 #include "http/HttpRequest.h"

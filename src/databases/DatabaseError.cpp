@@ -19,6 +19,7 @@ DatabaseError::code() const noexcept
     return code_;
 }
 
+// 同一个 SQLSTATE 可能来自不同唯一约束。业务层可用约束名进一步区分可重试冲突。
 std::optional<std::string> DatabaseError::constraint() const noexcept {
     return constraint_;
 }

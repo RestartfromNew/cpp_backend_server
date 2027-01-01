@@ -89,6 +89,7 @@ void TcpServer::listenSocket() {
         << port_
         << std::endl;
 }
+// 监听套接字留给下一次 accept，返回的新描述符由单条连接的生命周期管理。
 UniqueFd TcpServer::acceptConnection() {
     pollfd descriptor{server_fd_.get(), POLLIN, 0};
     const int ready = poll(&descriptor, 1, 100);

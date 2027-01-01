@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Define the device verification and registration paths to a completed login.
+ * @note 密码通过先取得短期票据。验证已有设备或登记新设备成功后，才拿到正式令牌。
+ */
 #pragma once
 #include <boost/uuid/uuid.hpp>
 #include <optional>

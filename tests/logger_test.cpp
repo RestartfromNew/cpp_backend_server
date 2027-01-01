@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exercise the structured logger with test events.
+ * @note 对应的输出检查见 logger_output_test.py。
+ */
 #include "common/Logger.h"
 #include <cerrno>
 #include <stdexcept>

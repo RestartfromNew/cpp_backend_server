@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Describe an installation channel and its current delivery authorization.
+ * @note 安装标识定位应用实例，设备标识对应登录设备。切号时两者的关系可能改变。
+ */
 //
 // Created by yangb on 2026/12/1.
 //

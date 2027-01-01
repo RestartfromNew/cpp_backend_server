@@ -1,3 +1,7 @@
+/** @file
+ * @brief Provide a configurable account fixture.
+ * @note 修改账号存在性或激活状态可覆盖登录失败分支。
+ */
 #pragma once
 #include <optional>
 #include <boost/uuid/uuid.hpp>

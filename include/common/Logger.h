@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Format structured events and scoped operation diagnostics.
+ * @note 一次业务可能跨线程，按事件和操作编号串联日志。不要把验证码、原始令牌和消息正文作为字段。
+ */
 #pragma once
 
 #include <atomic>

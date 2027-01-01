@@ -165,6 +165,7 @@ ApnsBindingResult ApnsRepository::bindToken(const BindingRecord& candidate,
         // 当前行锁只保证串行化，不保证后来到达的请求在业务上较新。
         // 精确的Redis暂停入口：凭据/设备已验证、旧行已锁定，尚未修改任何记录。
         // 回调由Service实现；实际Redis接入时必须有超时，不能在此调用APNs。
+        // 此时安装与旧绑定已经锁定。只有绑定变化才走这个回调，重复登记要单独看版本和更新时间。
         if (changed && before_write) before_write(previous, ownership_changed);
 
         const auto version = db.execute(R"(

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Execute parameterized SQL and control transaction boundaries.
+ * @note 执行回调正常返回就提交，即使返回 false 也是如此。需要撤销已经执行的写入时必须让异常传出回调。
+ */
 //
 // Created by yangb on 2026/9/2.
 //
@@ -64,7 +69,13 @@ public:
  * @throws std::runtime_error If the query execution fails.
  */
     DatabaseResult execute(std::string_view sql,std::span<const std::string> parameters = {});
-    // 回调只能使用当前连接；异常回滚再抛出。成功返回前已提交，空业务结果仍可能提交只读事务。
+    /**
+     * @brief Execute a callback within one transaction on this connection.
+     * @param operation Callback that performs all queries through this connection.
+     * @return The callback result after commit, or void for a void callback.
+     * @throws DatabaseError If a transaction command fails.
+     * @note 回调抛异常时尝试回滚并保留原始异常。返回 false 或空结果仍然会提交。
+     */
     template <typename Function> auto withTransaction(Function&& operation)-> std::invoke_result_t<Function&&>
     {
         using Result = std::invoke_result_t<Function&&>;

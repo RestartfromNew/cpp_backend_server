@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exercise WebSocket connection lifecycle behavior.
+ * @note 跟踪连接建立与释放，关注描述符是否仍由正确的对象持有。
+ */
 #include "auth/AccessTokenService.h"
 #include "common/UniqueFd.h"
 #include "handler/Router.h"

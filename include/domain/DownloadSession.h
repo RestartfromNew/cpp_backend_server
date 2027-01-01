@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Track download progress and identify asynchronous disk reads.
+ * @note 读盘完成时连接可能已经关闭。核对任务身份后才能把结果交还当前会话。
+ */
 //
 // Created by yangb on 2026/11/16.
 //

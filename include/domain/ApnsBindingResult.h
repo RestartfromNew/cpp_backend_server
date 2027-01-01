@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Separate committed binding changes from cache synchronization status.
+ * @note 先看数据库状态，再看 redis_synced。缓存发布失败仍可能已经更新了绑定。
+ */
 #pragma once
 #include "domain/ApnsBinding.h"
 #include <optional>

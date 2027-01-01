@@ -1,3 +1,5 @@
+# Inspect captured logging output.
+# 检查输出内容时关注敏感字段是否泄露，不能只看进程退出码。
 """Run a compiled logger_test executable in fresh processes for each LOG_LEVEL."""
 import json,os,subprocess,sys
 

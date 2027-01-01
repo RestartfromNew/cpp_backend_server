@@ -106,6 +106,7 @@ void ThreadPool::worker(std::size_t index) {
             try {
                 std::optional<PendingWebsocket> result=session.HandleHttpSession();
                 if (result.has_value()) {
+                    // 升级请求在此离开 HTTP 工作线程。之后的握手与帧读取请跟到 WebsocketWorker。
                     webSocketPool_.forward_connections(std::move(*result));
                     std::lock_guard lock(mutex_);
                     active_fds_.erase(rawFd);

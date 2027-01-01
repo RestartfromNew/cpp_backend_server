@@ -420,6 +420,7 @@ void UploadReactor::run() {
     while (!sessionMap.empty()) removeSession(sessionMap.begin()->first);
 }
 
+// 停机时有些连接已经消失，仍要处理已认领上传和未完成的异步结果。
 void UploadReactor::settleStoppedUploads() {
     // Reactor 和线程池均已停止，处理尚未回到 Session 的认领。
     while (!verification_queue_->completions.empty()) {
@@ -826,6 +827,7 @@ void UploadReactor::drainVerificationResults() {
             if (completion.claim) failClaim(completion.claim->upload_id, "upload_connection_closed");
             continue;
         }
+        // 只有通过授权的结果才能交给当前会话。后续写盘或校验失败时，靠这份认领信息收尾。
         session.claim = std::move(completion.claim);
         Logger::write(Level::Info, "UploadReactor", "verification_result_received",
             {{"fd", fd}, {"generation", completion.identity.generation}});

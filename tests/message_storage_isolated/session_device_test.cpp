@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Check session and request device identity.
+ * @note 请求中的设备 ID 必须与已认证会话匹配。
+ */
 #include "websocket/WebSocketDispatcher.h"
 #include "service/ServiceThreadPool.h"
 #include <iostream>

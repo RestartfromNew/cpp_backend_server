@@ -33,6 +33,7 @@ HttpResponse RefreshTokenHandler::VerifyRefreshToken(const HttpRequest& request)
         );
     }
     std::string refreshToken = refreshTokenIterator->get_ref<const std::string&>();
+    // 这里只调用 validate。排查刷新行为时不要把仓库提供的 rotate 当成本入口已经执行的步骤。
     auto refreshTokenResult=refreshTokenService_.validate(refreshToken);
   if (std::holds_alternative<RefreshTokenStatus>(refreshTokenResult)) {
       const auto& status = std::get<RefreshTokenStatus>(refreshTokenResult);

@@ -272,6 +272,7 @@ ResetPasswordResult UserService::resetPassword(const boost::uuids::uuid& verific
     const auto old_hash = repository_.findResetPasswordHash(verification_id);
     if (!old_hash) return {ResetPasswordStatus::InvalidVerification};
     if (verifyPassword(*old_hash, password)) return {ResetPasswordStatus::SamePassword};
+    // 耗时的密码哈希在持有行锁之前生成。仓库再用之前读到的哈希排除并发密码变更。
     auto account = repository_.resetPassword(verification_id, *old_hash, passwordHash(password));
     if (!account) return {ResetPasswordStatus::InvalidVerification};
     auto& [user_id, device_ids] = *account;

@@ -1,3 +1,5 @@
+# Repair device timestamps in generated load fixtures.
+# 修正已有导入脚本，避免重新生成整套密钥和 CSV 文件。
 """Repair an existing fixture import.sql without regenerating CSV/key material."""
 import argparse
 import os

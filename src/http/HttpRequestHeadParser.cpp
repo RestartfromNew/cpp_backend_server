@@ -36,6 +36,7 @@ std::string_view trimWhitespace(std::string_view value) {
 }
 }
 
+// 区分请求头还没收齐与已经确定格式错误。前者等待下一批数据，后者才能直接拒绝。
 HttpRequestHeadResult HttpRequestHeadParser::parse(std::string_view input) {
     // TCP 不保留请求边界；没有完整请求头时，调用者保留缓冲区，等待下一次连接 socket 可读。
     const auto ending = input.find("\r\n\r\n");

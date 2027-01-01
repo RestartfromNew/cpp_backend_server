@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Persist upload authorizations and resolve accessible storage objects.
+ * @note 数据库记录文件状态和存储键。排查上传失败时要同时核对授权、认领和最终落库。
+ */
 //
 // Created by yangb on 2026/11/11.
 //
@@ -19,8 +24,12 @@ public:
         const std::string& token_hash_hex, const UploadPermissionRequest& request);
     [[nodiscard]] VerifyPermissionResult verifyUploadPermission(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& upload_id, const std::string& token_hash_hex, std::uint64_t content_length);
+    /// @brief Claim a valid upload authorization for one transfer.
+    /// @note 认领把授权状态推进到接收中，防止两条连接同时用一份凭据上传。
     std::variant<VerifyPermissionResult, ClaimedUpload> claimUpload(const boost::uuids::uuid& user_id,
         const boost::uuids::uuid& upload_id, const std::string& token_hash_hex, std::uint64_t content_length);
+    /// @brief Record completion and start the retention window for an unreferenced file.
+    /// @note 文件已上传和消息已引用是两件事，排查过期要看未引用期限。
     bool finishUpload(const boost::uuids::uuid& upload_id, std::uint64_t size, const std::string& digest);
     void failUpload(const boost::uuids::uuid& upload_id, const std::string& code);
 

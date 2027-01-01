@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Open storage files and perform block I/O for transfer tasks.
+ * @note 从 FILE_STORAGE_ROOT 找磁盘根目录。排查文件丢失时同时核对存储键和文件是否落盘。
+ */
 //
 // Created by yangb on 2026/11/4.
 //

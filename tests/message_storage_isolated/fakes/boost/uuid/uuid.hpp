@@ -1,3 +1,7 @@
+/** @file
+ * @brief Represent fixture UUIDs without the production Boost dependency.
+ * @note 隔离测试依赖可比较的标识，真实格式约束仍需集成测试。
+ */
 #pragma once
 #include <string>
 namespace boost::uuids {

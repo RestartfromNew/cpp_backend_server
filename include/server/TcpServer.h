@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Manage the listening socket and accept incoming connections.
+ * @note 监听描述符负责接入，新连接有自己的描述符，关闭监听与清理已接入连接分开处理。
+ */
 //
 // Created by yangb on 2026/9/1.
 //

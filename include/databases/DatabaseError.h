@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Carry PostgreSQL diagnostics across the repository boundary.
+ * @note 按错误类别和 SQLSTATE 选择响应，避免依赖数据库错误消息的语言或格式。
+ */
 //
 // Created by yangb on 2026/9/4.
 //

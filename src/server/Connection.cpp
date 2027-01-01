@@ -43,6 +43,7 @@ void Connection::write(std::string_view data) {
     //write只负责追加
     output_buffer_.append(data.data(), data.size());
 }
+// 返回值描述本轮写出进度。判断连接能否安全关闭还要看输出缓冲是否为空。
 ssize_t Connection::flush() {
     //真正负责发送
 

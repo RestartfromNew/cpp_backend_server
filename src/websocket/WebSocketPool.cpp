@@ -301,6 +301,7 @@ bool WebSocketPool::answerNewCall(const boost::uuids::uuid &call_id,const boost:
         }
         if (!device_found) return false;
 
+        // 记录锁阻止同一通话被两台设备抢接，索引写锁阻止同一设备同时接起两通电话。不要持有索引锁等待另一条记录锁。
         std::unique_lock index_lock(calls_mutex_);
         const auto caller_active = active_call_by_device_.find(call.caller_device_id);
         const auto receiver_active = active_call_by_device_.find(receiver_device_id);
@@ -575,6 +576,7 @@ CallConnectedStatus WebSocketPool::ConnectedCall(const boost::uuids::uuid& call_
             return CallConnectedStatus::Waiting;
 
         // 两个flag的检查与状态转换在同一把记录锁内，只执行一次。
+        // 恢复媒体时沿用首次接通时间，避免重连后把之前的通话时长清零。
         if (!call.connected_at) call.connected_at = std::chrono::steady_clock::now();
         if (call.reconnect) {
             backend::logging::Logger::write(backend::logging::Level::Info, "WebSocketPool",
@@ -1205,5 +1207,6 @@ void WebSocketPool::confirmMediaProbe(const boost::uuids::uuid& call_id,
 
     call.detection_response_deadline.reset();
     call.detection_misses = 0;
+    // 正常响应只安排下一次询问。等待回复看 detection_response_deadline，等待下一轮看 next_detection。
     call.next_detection = now + std::chrono::seconds{15};
 }

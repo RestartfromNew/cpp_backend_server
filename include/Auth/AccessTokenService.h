@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Issue and verify signed access tokens.
+ * @note JWT 验签只解决凭据有效性。追查设备归属时，继续看 SessionIdentityService。
+ */
 //
 // Created by yangb on 2026/9/16.
 //

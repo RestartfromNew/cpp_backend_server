@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Generate refresh secrets and validate stored token records.
+ * @note 客户端持有原值，数据库按摘要查找。撤销或过期都会阻止后续刷新。
+ */
 //
 // Created by yangb on 2026/9/16.
 //

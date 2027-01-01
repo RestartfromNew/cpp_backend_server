@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Record delivery diagnostics for message recall events.
+ * @note 用同一次撤回操作的标识串联日志，区分写库、在线路由和 Worker 缓冲阶段。
+ */
 #pragma once
 
 #include "common/Logger.h"

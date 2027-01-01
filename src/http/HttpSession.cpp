@@ -82,6 +82,7 @@ std::optional<PendingWebsocket> HttpSession::HandleHttpSession() {
 
             if (websocketUpgrade) {
                 backend::logging::Logger::write(backend::logging::Level::Debug, "http", "upgrade_forwarded");
+                // 交接的是原连接和已经解析的升级请求。移交后普通 HTTP 响应路径不能再写同一个套接字。
                 return PendingWebsocket{std::move(connection_),std::move(request)};
             }
             try {

@@ -1,3 +1,8 @@
+/**
+ * @file
+ * @brief Exercise ticket issuance, concurrent redemption and rollback.
+ * @note 真实服务与仓库搭配模拟依赖，能检查分支和回滚逻辑，不能代替真实 PostgreSQL 锁测试。
+ */
 #include "service/LoginService.h"
 #include <future>
 #include <iostream>
